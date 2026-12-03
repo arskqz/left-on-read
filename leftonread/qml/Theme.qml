@@ -24,9 +24,22 @@ QtObject {
         return Qt.rgba(c.r, c.g, c.b, alpha)
     }
 
+    function isLight(c) {
+        return (0.299 * c.r + 0.587 * c.g + 0.114 * c.b) > 0.55
+    }
+
     // Readable text colour on top of `c`.
     function onColor(c) {
-        return (0.299 * c.r + 0.587 * c.g + 0.114 * c.b) > 0.55 ? "#020618" : "#FFFFFF"
+        return isLight(c) ? "#020618" : "#FFFFFF"
+    }
+
+    // Text / dimmed text for drawing straight on the window background `bg`
+    // (pass settings.effectiveBackground), readable on light colours too.
+    function textOn(bg) {
+        return isLight(bg) ? "#14161C" : text
+    }
+    function textDimOn(bg) {
+        return isLight(bg) ? "#4A4F5C" : textDim
     }
 
     function statusColor(status) {

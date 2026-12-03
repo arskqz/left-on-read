@@ -4,8 +4,11 @@ import ".."
 
 // Flat rounded button that follows the highlight colour.
 // Never takes focus, so clicking it does not steal focus from the list or an editor.
+// Sits straight on the window background, so its text follows that colour.
 Button {
     id: control
+
+    readonly property color fg: Theme.textOn(settings.effectiveBackground)
 
     property bool accent: false
     property string tip: ""
@@ -27,9 +30,9 @@ Button {
         horizontalAlignment: Text.AlignHCenter
         verticalAlignment: Text.AlignVCenter
         elide: Text.ElideRight
-        color: !control.enabled ? Theme.fade(Theme.textDim, 0.5)
+        color: !control.enabled ? Theme.fade(Theme.textDimOn(settings.effectiveBackground), 0.5)
              : (control.accent || control.checked) ? settings.highlightColor
-             : Theme.text
+             : control.fg
     }
 
     background: Rectangle {
@@ -38,7 +41,7 @@ Button {
         radius: Theme.smallRadius
         color: control.down ? Theme.fade(settings.highlightColor, 0.25)
              : (control.hovered || control.checked) ? Theme.fade(settings.highlightColor, 0.12)
-             : Qt.rgba(1, 1, 1, 0.04)
+             : Theme.fade(control.fg, 0.06)
         border.width: control.checked ? 1 : 0
         border.color: settings.highlightColor
     }

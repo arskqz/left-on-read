@@ -12,7 +12,7 @@ from PySide6.QtGui import QColor, QGuiApplication  # noqa: E402
 from leftonread.app import create_engine  # noqa: E402
 from leftonread.bridge.backend import Backend  # noqa: E402
 from leftonread.bridge.models import ConversationListModel, MessageListModel  # noqa: E402
-from leftonread.bridge.settings import MAX_RECENT, AppSettings, migrate_legacy_settings  # noqa: E402
+from leftonread.bridge.settings import MAX_RECENT, AppSettings  # noqa: E402
 from leftonread.core.model import Conversation, Message, validate  # noqa: E402
 from leftonread.core.project import Project  # noqa: E402
 
@@ -125,34 +125,6 @@ def test_settings_recent(settings, tmp_path):
     assert "p5.dsproj" not in [r["name"] for r in settings.recentProjects]
 
 
-def test_migrate_legacy_settings(app, tmp_path):
-    def ini(name):
-        return QSettings(str(tmp_path / f"{name}.ini"), QSettings.Format.IniFormat)
-
-    old_dir, new_dir = tmp_path / "old" / "backdrops", tmp_path / "new" / "backdrops"
-    old_dir.mkdir(parents=True)
-    (old_dir / "sky.png").write_bytes(b"png")
-    legacy = ini("legacy")
-    legacy.setValue("appearance/highlight", "#ff8800")
-    legacy.setValue("appearance/backdrop", url(old_dir / "sky.png").toString())
-    legacy.setValue("recent/projects", '["a.dsproj"]')
-    legacy.sync()
-
-    store = ini("new")
-    assert migrate_legacy_settings(store, legacy, new_dir, old_dir)
-    assert (new_dir / "sky.png").read_bytes() == b"png" and (old_dir / "sky.png").exists()
-    migrated = AppSettings(ini("new"), new_dir)
-    assert migrated.highlightColor.name() == "#ff8800"
-    assert migrated.backdrop == url(new_dir / "sky.png").toString()
-    assert [r["path"] for r in migrated.recentProjects] == ["a.dsproj"]
-
-    # Once the new store has anything in it, it is never touched again.
-    legacy.setValue("appearance/highlight", "#123456")
-    assert not migrate_legacy_settings(ini("new"), legacy, new_dir, old_dir)
-    assert AppSettings(ini("new"), new_dir).highlightColor.name() == "#ff8800"
-    assert not migrate_legacy_settings(ini("empty"), ini("nothing"), tmp_path / "x", tmp_path / "y")
-
-
 def test_settings_backdrops(settings, tmp_path):
     folder = tmp_path / "backdrops"
     folder.mkdir()
@@ -167,6 +139,27 @@ def test_settings_backdrops(settings, tmp_path):
     assert settings.backdrop.endswith("a.png")
     (folder / "a.png").unlink()
     assert settings.backdrop == ""  # a vanished file is ignored
+
+
+def test_background_is_colour_or_backdrop(settings, tmp_path):
+    from leftonread.bridge.settings import BACKDROP_DIM
+
+    folder = tmp_path / "backdrops"
+    folder.mkdir()
+    (folder / "a.png").write_bytes(b"")
+    settings.reloadBackdrops()
+
+    settings.setBackgroundColor(QColor("#ffffff"))
+    assert settings.effectiveBackground.name() == "#ffffff"
+
+    # A backdrop is dimmed with a neutral colour, not the background colour.
+    settings.setBackdrop(settings.backdrops[0])
+    assert settings.effectiveBackground.name() == QColor(BACKDROP_DIM).name()
+
+    # Picking a colour turns the backdrop off.
+    settings.setBackgroundColor(QColor("#336699"))
+    assert settings.backdrop == ""
+    assert settings.effectiveBackground.name() == "#336699"
 
 
 # -- backend ------------------------------------------------------------------
@@ -412,6 +405,68 @@ def test_backend_new_conversation(backend, project_file, tmp_path, unsloth_sampl
     assert (tmp_path / "out.json").read_bytes() == unsloth_sample.read_bytes()
 
 
+def test_backend_undo_edit_stays_in_conversation(backend, project_file):
+    backend.openProject(url(project_file))
+    backend.keep()  # a review decision on conversation 1; now on 2
+    current = backend.currentStats["id"]
+    backend.undoEdit()  # last change is not an edit of this conversation: ignored
+    assert backend.reviewedCount == 1 and backend.currentStats["id"] == current
+
+    turns = backend.messages.rowCount()
+    backend.deleteMessage(1)
+    backend.setMessageContent(0, "changed")
+    backend.undoEdit()
+    assert backend.messages.data(backend.messages.index(0)) != "changed"
+    assert backend.messages.rowCount() == turns - 1
+    backend.undoEdit()
+    assert backend.messages.rowCount() == turns
+    backend.undoEdit()  # only the keep is left: untouched
+    assert backend.reviewedCount == 1
+
+
+def test_backend_undo_notes(backend, project_file):
+    notes = []
+    backend.undoNote.connect(notes.append)
+    backend.openProject(url(project_file))
+    cid = backend.currentStats["id"]
+
+    backend.setMessageContent(1, "typo")
+    backend.moveMessage(1, 1)
+    backend.keep()
+    backend.undo(); backend.undo(); backend.undo()  # keep, move, text: all silent
+    assert notes == []
+
+    backend.deleteMessage(1)
+    backend.undo()
+    assert notes == [f"Undone: deleted turn restored in #{cid}"]
+    backend.insertMessage(1, "user")
+    backend.undo()
+    assert notes[-1] == f"Undone: added turn removed from #{cid}"
+    backend.newConversation()
+    new = backend.currentStats["id"]
+    backend.undo()
+    assert notes[-1] == f"Undone: new conversation #{new} removed"
+
+
+def test_undo_review_stops_at_edits(backend, project_file):
+    notes = []
+    backend.undoNote.connect(notes.append)
+    backend.openProject(url(project_file))
+    first = backend.currentStats["id"]
+    backend.deleteMessage(1)  # an edit
+    backend.archive()  # then a review decision; moves on
+    backend.undoReview()  # reverts the archive
+    assert backend.reviewedCount == 0 and backend.currentStats["id"] == first
+    turns = backend.messages.rowCount()
+    backend.undoReview()  # an accidental second press: the edit is left alone
+    assert backend.messages.rowCount() == turns
+    assert notes[-1] == f"Next undo is an edit in #{first}: open it and press E, then Ctrl+Z"
+    backend.undoEdit()  # from edit mode it works
+    assert backend.messages.rowCount() == turns + 1
+    backend.undoEdit()
+    assert notes[-1] == "No more edits to undo in this conversation"
+
+
 def test_backend_resumes_where_left(settings, project_file):
     first = Backend(settings=settings)
     first.openProject(url(project_file))
@@ -506,12 +561,22 @@ def test_edit_mode_keyboard(app, settings, project_file):
     assert backend.messages.rowCount() == 4
     assert backend.currentStats["turns"] == 3
 
-    # Ctrl+Enter adds a turn after the focused one (turn 1, now the assistant reply)
-    # with the alternating role, and puts the cursor in it.
-    key(Qt.Key.Key_Return, Qt.KeyboardModifier.ControlModifier)
+    # Ctrl+Z inside a turn brings the whole deleted turn back (not a text undo),
+    # and the cursor returns to that position.
+    key(Qt.Key.Key_Z, Qt.KeyboardModifier.ControlModifier)
     assert backend.messages.rowCount() == 5
+    assert view.property("currentTurn") == 1
+    key(Qt.Key.Key_D, Qt.KeyboardModifier.ControlModifier)
+    assert backend.messages.rowCount() == 4
+
+    # Shift+Enter adds a turn after the focused one (turn 1, now the assistant reply)
+    # with the alternating role, and puts the cursor in it; no line break is typed.
     msgs = backend.messages
+    before = msgs.data(msgs.index(1))
+    key(Qt.Key.Key_Return, Qt.KeyboardModifier.ShiftModifier)
+    assert msgs.rowCount() == 5
     assert [msgs.data(msgs.index(i), msgs.RoleRole) for i in (1, 2)] == ["assistant", "user"]
+    assert msgs.data(msgs.index(1)) == before
     assert view.property("currentTurn") == 2
     key(Qt.Key.Key_H)
     key(Qt.Key.Key_Tab)  # leaving the turn saves it

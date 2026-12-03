@@ -45,7 +45,7 @@ RowLayout {
 
             Label {
                 text: qsTr("Tools")
-                color: Theme.text
+                color: Theme.textOn(settings.effectiveBackground)
                 font.pixelSize: 16
                 Layout.alignment: Qt.AlignHCenter
                 Layout.bottomMargin: 6
@@ -64,7 +64,7 @@ RowLayout {
             }
             Label {
                 text: qsTr("Search and replace arrive in Phase 3.")
-                color: Theme.textDim
+                color: Theme.textDimOn(settings.effectiveBackground)
                 font.pixelSize: 11
                 Layout.alignment: Qt.AlignHCenter
             }

@@ -7,7 +7,6 @@ the network: the backdrops folder is a local directory the user fills.
 from __future__ import annotations
 
 import json
-import shutil
 from pathlib import Path
 
 from PySide6.QtCore import Property, QObject, QSettings, QStandardPaths, QUrl, Signal, Slot
@@ -15,6 +14,7 @@ from PySide6.QtGui import QColor, QDesktopServices
 
 DEFAULT_BACKGROUND = "#020618"
 DEFAULT_HIGHLIGHT = "#01ffff"
+BACKDROP_DIM = "#000000"  # laid over a backdrop (semi-transparent) so text stays readable
 MAX_RECENT = 10
 BACKDROP_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp"}
 
@@ -22,28 +22,6 @@ BACKDROP_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp"}
 def default_backdrops_dir() -> Path:
     base = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.AppDataLocation)
     return Path(base) / "backdrops"
-
-
-LEGACY_NAME = "dataformatter"  # organisation and application name before the rename
-
-
-def migrate_legacy_settings(store: QSettings, legacy: QSettings, backdrops_dir: Path, legacy_backdrops_dir: Path) -> bool:
-    """Copy settings and backdrops saved under the app's old name, once.
-
-    Runs only while the new store is empty, so it never overwrites anything.
-    The old settings and files are left in place. Returns True if it copied.
-    """
-    if store.allKeys() or not legacy.allKeys():
-        return False
-    for key in legacy.allKeys():
-        store.setValue(key, legacy.value(key))
-    if legacy_backdrops_dir.is_dir() and not backdrops_dir.exists():
-        shutil.copytree(legacy_backdrops_dir, backdrops_dir)
-        backdrop = Path(QUrl(str(store.value("appearance/backdrop", "") or "")).toLocalFile())
-        if backdrop.parent == legacy_backdrops_dir:
-            store.setValue("appearance/backdrop", QUrl.fromLocalFile(str(backdrops_dir / backdrop.name)).toString())
-    store.sync()
-    return True
 
 
 class AppSettings(QObject):
@@ -81,12 +59,19 @@ class AppSettings(QObject):
             return ""
         return value
 
+    def _effective_background(self) -> QColor:
+        """What text drawn straight on the window sits on: the backdrop's dim, or the colour."""
+        return QColor(BACKDROP_DIM) if self._backdrop() else self._background()
+
     backgroundColor = Property(QColor, _background, notify=appearanceChanged)
+    effectiveBackground = Property(QColor, _effective_background, notify=appearanceChanged)
     highlightColor = Property(QColor, _highlight, notify=appearanceChanged)
     backdrop = Property(str, _backdrop, notify=appearanceChanged)
 
     @Slot(QColor)
     def setBackgroundColor(self, color: QColor) -> None:
+        """Background is a colour or a backdrop, never both: picking a colour drops the backdrop."""
+        self._store.setValue("appearance/backdrop", "")
         self._set("appearance/background", QColor(color).name())
 
     @Slot(QColor)

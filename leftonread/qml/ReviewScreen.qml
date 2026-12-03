@@ -52,6 +52,19 @@ RowLayout {
         })
     }
 
+    // Edit-mode undo: saves the open field, then reverts the last edit of this
+    // conversation (an unsaved change in the field is therefore what goes first).
+    function undoEdit() {
+        const turn = messageView.currentTurn
+        commit()
+        backend.undoEdit()
+        Qt.callLater(() => {
+            const i = Math.max(0, Math.min(turn, messageView.count - 1))
+            if (messageView.count > 0 && !messageView.focusTurn(i, -1, true))
+                messageView.focusTurn(i, 1, false)
+        })
+    }
+
     // Swap turn `index` with its neighbour; the cursor follows the moved turn.
     function moveTurn(index, step) {
         commit()
@@ -111,7 +124,7 @@ RowLayout {
         onActivated: root.moveTurn(messageView.currentTurn, 1)
     }
     Shortcut {
-        sequences: ["Ctrl+Return", "Ctrl+Enter"]
+        sequences: ["Shift+Return", "Shift+Enter", "Ctrl+Return", "Ctrl+Enter"]
         enabled: root.visible && root.editing
         onActivated: root.insertAfterCurrent()
     }
@@ -161,6 +174,7 @@ RowLayout {
                 onDeleteRequested: (index) => root.deleteTurn(index)
                 onInsertRequested: (index, role) => root.insertTurn(index, role)
                 onMoveRequested: (index, step) => root.moveTurn(index, step)
+                onUndoRequested: root.undoEdit()
             }
 
             Label {
@@ -179,10 +193,21 @@ RowLayout {
                 anchors.bottomMargin: 14
                 keysEnabled: root.visible && !root.typing
             }
+            UndoToast {
+                id: undoToast
+                objectName: "undoToast"
+                anchors.horizontalCenter: parent.horizontalCenter
+                anchors.top: parent.top
+                anchors.topMargin: 14
+            }
             Connections {
                 target: backend
                 function onArchived(id) { reasonToast.show(id) }
-                function onProjectChanged() { reasonToast.dismiss() }
+                function onUndoNote(text) { undoToast.show(text) }
+                function onProjectChanged() {
+                    reasonToast.dismiss()
+                    undoToast.dismiss()
+                }
             }
         }
 
@@ -214,7 +239,7 @@ RowLayout {
         }
         Label {
             text: qsTr("reviewed")
-            color: Theme.textDim
+            color: Theme.textDimOn(settings.effectiveBackground)
             font.pixelSize: 11
             Layout.alignment: Qt.AlignHCenter
         }
@@ -224,7 +249,7 @@ RowLayout {
             Layout.rightMargin: 20
             implicitHeight: 4
             radius: 2
-            color: Qt.rgba(1, 1, 1, 0.1)
+            color: Theme.fade(Theme.textOn(settings.effectiveBackground), 0.12)
             Rectangle {
                 height: parent.height
                 radius: 2

@@ -358,6 +358,13 @@ class Project:
     def can_undo(self) -> bool:
         return self._conn.execute("SELECT EXISTS (SELECT 1 FROM history)").fetchone()[0] == 1
 
+    def last_change(self) -> list[tuple[int, str]]:
+        """The (conversation id, action) pairs the next ``undo()`` reverts; empty if none."""
+        return self._conn.execute(
+            "SELECT conversation_id, action FROM history"
+            " WHERE group_id = (SELECT MAX(group_id) FROM history) ORDER BY id"
+        ).fetchall()
+
     def undo(self) -> list[int]:
         """Undo the last change (or batch). Returns the affected conversation ids."""
         with self._conn:

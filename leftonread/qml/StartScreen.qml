@@ -98,7 +98,7 @@ RowLayout {
 
             Label {
                 text: "Left on Read"
-                color: Theme.text
+                color: Theme.textOn(settings.effectiveBackground)
                 font.pixelSize: 26
                 Layout.alignment: Qt.AlignHCenter
                 Layout.bottomMargin: 14

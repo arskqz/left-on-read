@@ -14,6 +14,7 @@ ListView {
     signal deleteRequested(int index)
     signal insertRequested(int index, string role)
     signal moveRequested(int index, int step)
+    signal undoRequested()
 
     // Role for a turn added after one with `role`: turns alternate user / assistant.
     function nextRole(role) {
@@ -183,7 +184,7 @@ ListView {
                 }
                 ToolTip.visible: insertArea.containsMouse
                 ToolTip.delay: 500
-                ToolTip.text: qsTr("Insert an empty %1 turn after this one (Ctrl+Enter).").arg(view.nextRole(msg.role))
+                ToolTip.text: qsTr("Insert an empty %1 turn after this one (Shift+Enter).").arg(view.nextRole(msg.role))
             }
             Label {
                 visible: view.editing
@@ -243,7 +244,8 @@ ListView {
             onActiveFocusChanged: if (activeFocus) view.currentTurn = msg.index
 
             // Edit mode: Tab / Shift+Tab go to the next / previous turn; arrows cross
-            // into the neighbouring turn from the first / last line.
+            // into the neighbouring turn from the first / last line; Shift+Enter adds
+            // the next turn below instead of a line break (plain Enter still breaks the line).
             function onFirstLine() { return cursorRectangle.y <= positionToRectangle(0).y }
             function onLastLine() { return cursorRectangle.y >= positionToRectangle(length).y }
 
@@ -251,6 +253,12 @@ ListView {
                 event.accepted = false
                 if (!view.editing)
                     return
+                // Ctrl+Z steps back whole edits (turns first), not the field's own text undo.
+                if (event.matches(StandardKey.Undo)) {
+                    view.undoRequested()
+                    event.accepted = true
+                    return
+                }
                 const plain = event.modifiers === Qt.NoModifier
                 if (event.key === Qt.Key_Tab && plain)
                     event.accepted = view.focusTurn(msg.index + 1, 1, false) || true
@@ -260,6 +268,11 @@ ListView {
                     event.accepted = view.focusTurn(msg.index - 1, -1, true)
                 else if (event.key === Qt.Key_Down && plain && onLastLine())
                     event.accepted = view.focusTurn(msg.index + 1, 1, false)
+                else if ((event.key === Qt.Key_Return || event.key === Qt.Key_Enter)
+                         && (event.modifiers & ~Qt.KeypadModifier) === Qt.ShiftModifier) {
+                    view.insertRequested(msg.index + 1, view.nextRole(msg.role))
+                    event.accepted = true
+                }
             }
         }
     }
