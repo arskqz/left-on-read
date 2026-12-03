@@ -3,8 +3,13 @@
 A local desktop tool for reviewing and editing chat-format fine-tuning datasets,
 so you don't have to scroll through 20k+ lines of JSON.
 
-> **Status:** early development. The core library, the project file and a
-> first plain UI shell (import, open, export, conversation list) are in place.
+> **Status:** Review mode is done and has been tested on Windows 11 and Fedora:
+> keep / archive / skip, review queues, archive reasons, editing turns, undo and
+> clean export. Finder (search, replace, tags, statistics) is a placeholder that
+> arrives in the next phases.
+>
+> **New here? Read the [user guide](docs/user-guide.md).** The app is
+> keyboard-first, and the guide walks through a full session and lists every shortcut.
 
 ## Principles
 
@@ -34,7 +39,7 @@ uv run leftonread                              # start the app
 uv run leftonread check path/to/dataset.json   # command-line check
 ```
 
-The UI is Qt Quick (QML) via PySide6. `check` reports the detected schema and formatting, lists validation warnings,
+The UI is Qt Quick (QML) via PySide6. See the [user guide](docs/user-guide.md) for how to use it. `check` reports the detected schema and formatting, lists validation warnings,
 and verifies that import → export reproduces the file exactly.
 
 ## Development

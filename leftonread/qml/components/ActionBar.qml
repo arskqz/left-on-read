@@ -85,11 +85,11 @@ RowLayout {
                         ["N", qsTr("New conversation")],
                         ["E / Ctrl+E", qsTr("Start / stop editing")],
                         ["Tab / ↑ ↓", qsTr("Next / previous turn (editing)")],
-                        ["Ctrl+Enter", qsTr("Add turn below (editing)")],
+                        ["Shift+Enter", qsTr("Add turn below (editing)")],
                         ["Alt+↑ / Alt+↓", qsTr("Move turn up / down (editing)")],
                         ["1 – 4", qsTr("Archive reason (right after archiving)")],
                         ["Ctrl+D", qsTr("Delete turn (editing)")],
-                        ["Ctrl+Z", qsTr("Undo")]
+                        ["Ctrl+Z", qsTr("Undo: keep / archive / new; edits only while editing")]
                     ]
                     delegate: RowLayout {
                         required property var modelData

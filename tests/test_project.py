@@ -128,6 +128,19 @@ def test_edit_and_undo(project):
     assert not project.can_undo
 
 
+def test_last_change(project):
+    assert project.last_change() == []
+    project.set_status(4, "keep")
+    edited = project.get(1)
+    edited.messages[1].content = "Hi"
+    with project.batch():
+        project.update_conversation(edited)
+        project.add_tag(2, "x")
+    assert project.last_change() == [(1, "edit"), (2, "tag")]
+    project.undo()
+    assert project.last_change() == [(4, "status")]
+
+
 def test_batch_is_one_undo_step(project):
     project.set_status(4, "keep")
     with project.batch():

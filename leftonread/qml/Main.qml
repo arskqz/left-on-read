@@ -65,16 +65,17 @@ ApplicationWindow {
             fillMode: Image.PreserveAspectCrop
             asynchronous: true
         }
-        Rectangle {  // dims the backdrop so text stays readable
+        Rectangle {  // dims the backdrop so text stays readable (neutral, not the background colour)
             anchors.fill: parent
             visible: settings.backdrop !== ""
-            color: settings.backgroundColor
+            color: settings.effectiveBackground
             opacity: 0.55
         }
     }
 
     menuBar: MenuBar {
-        background: Item { implicitHeight: 30 }
+        // A panel behind the titles keeps them readable on any background colour.
+        background: Rectangle { implicitHeight: 30; color: Theme.panel }
 
         Menu {
             title: qsTr("&File")
@@ -127,8 +128,12 @@ ApplicationWindow {
                 shortcut: StandardKey.Undo
                 enabled: backend.canUndo && !window.typing
                 onTriggered: {
-                    reviewScreen.commit()
-                    backend.undo()
+                    if (reviewScreen.editing) {
+                        reviewScreen.undoEdit()  // edit mode: only this conversation's edits
+                    } else {
+                        reviewScreen.commit()
+                        backend.undoReview()  // review actions only; stops at an edit
+                    }
                 }
             }
         }

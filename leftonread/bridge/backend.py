@@ -33,6 +33,7 @@ class Backend(QObject):
     message = Signal(str)  # something the user should read (errors, notes)
     schemaChoiceNeeded = Signal(list)  # labels; answer with importWithSchema(index)
     archived = Signal(int)  # conversation id; QML offers the archive reason quick pick
+    undoNote = Signal(str)  # an undo that changed something easy to miss, or why one was held back
 
     def __init__(self, parent: QObject | None = None, settings: AppSettings | None = None):
         super().__init__(parent)
@@ -254,12 +255,68 @@ class Backend(QObject):
     def undo(self) -> None:
         if self._project is None:
             return
+        before = {cid: self._turn_count(cid) for cid, _ in self._project.last_change()}
         ids = self._project.undo()
         if not ids:
             return
         self._model.refresh(self._project, ids)  # drops rows of conversations that no longer exist
         row = self._model.row_of(ids[0])
         self._select(row if row >= 0 else min(self._current_row, self._model.rowCount() - 1))
+        note = self._undo_note(before)
+        if note:
+            self.undoNote.emit(note)
+
+    def _turn_count(self, conversation_id: int) -> int | None:
+        """Number of turns, or None if the conversation doesn't exist."""
+        try:
+            return len(self._project.get(conversation_id).messages)
+        except KeyError:
+            return None
+
+    def _undo_note(self, before: dict[int, int | None]) -> str:
+        """Describe an undo only when it removed a conversation or added / removed
+        turns. Text edits, moves, status, tags and reasons stay silent."""
+        for cid, old in before.items():
+            new = self._turn_count(cid)
+            if old is not None and new is None:
+                return f"Undone: new conversation #{cid} removed"
+            if old is None or new is None or new == old:
+                continue
+            n = abs(new - old)
+            turns = "turn" if n == 1 else f"{n} turns"
+            if new > old:
+                return f"Undone: deleted {turns} restored in #{cid}"
+            return f"Undone: added {turns} removed from #{cid}"
+        return ""
+
+    @Slot()
+    def undoEdit(self) -> None:
+        """Undo for edit mode: only steps back through edits of the open conversation
+        (turns added / deleted / moved, saved text). Does nothing when the last change
+        is anything else, so it never reverts a keep / archive or jumps elsewhere."""
+        conv = self._current
+        if self._project is None or conv is None:
+            return
+        last = self._project.last_change()
+        if last and all(cid == conv.id and action == "edit" for cid, action in last):
+            self.undo()
+        else:
+            self.undoNote.emit("No more edits to undo in this conversation")
+
+    @Slot()
+    def undoReview(self) -> None:
+        """Undo outside edit mode: review actions only (keep / archive / reason /
+        new conversation). Stops at an edit instead of reverting it; that edit can
+        still be undone from edit mode on its conversation. Stopping (rather than
+        skipping past it) keeps the history in order."""
+        if self._project is None:
+            return
+        last = self._project.last_change()
+        edited = [cid for cid, action in last if action == "edit"]
+        if edited:
+            self.undoNote.emit(f"Next undo is an edit in #{edited[0]}: open it and press E, then Ctrl+Z")
+            return
+        self.undo()
 
     @Slot(int, str)
     def setMessageContent(self, index: int, text: str) -> None:
