@@ -12,6 +12,7 @@ made inside :meth:`Project.batch` form one undo step.
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -23,9 +24,12 @@ from . import io
 from .io import FileFormat
 from .model import ARCHIVE, STATUSES, Conversation, Issue, Message, validate
 from .schema import SchemaSpec
+from .search import Match, SearchResult, find_all, snippet
+from .tags import TagFilter
 
 SCHEMA_VERSION = 1
 PROJECT_SUFFIX = ".dsproj"
+SEARCH_LIMIT = 1000  # matches returned by Project.search; the counts cover all of them
 
 _DDL = """
 CREATE TABLE project (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -67,6 +71,10 @@ CREATE VIRTUAL TABLE messages_fts USING fts5(
     tokenize = 'unicode61 remove_diacritics 0'
 );
 """
+
+# History actions of bulk operations start with this; they form their own undo scope
+# (undone from Finder), separate from review actions and single-conversation edits.
+BULK_PREFIX = "bulk."
 
 _ORDER = "ORDER BY source_index IS NULL, source_index, id"
 _UI_PREFIX = "ui."
@@ -222,9 +230,24 @@ class Project:
         result.update(self._conn.execute("SELECT status, COUNT(*) FROM conversations GROUP BY status"))
         return result
 
-    def ids(self, statuses: str | Iterable[str] | None = None) -> list[int]:
+    def ids(self, statuses: str | Iterable[str] | None = None, tag_filter: TagFilter | None = None) -> list[int]:
         where, params = _status_filter(statuses)
-        return [r[0] for r in self._conn.execute(f"SELECT id FROM conversations {where} {_ORDER}", params)]
+        ids = [r[0] for r in self._conn.execute(f"SELECT id FROM conversations {where} {_ORDER}", params)]
+        if tag_filter is None:
+            return ids
+        tags = self._tag_map()
+        return [cid for cid in ids if tag_filter.matches(tags.get(cid, set()))]
+
+    def _tag_map(self) -> dict[int, set[str]]:
+        tags: dict[int, set[str]] = {}
+        for cid, tag in self._conn.execute("SELECT conversation_id, tag FROM tags"):
+            tags.setdefault(cid, set()).add(tag)
+        return tags
+
+    def tag_counts(self) -> list[tuple[str, int]]:
+        """Every tag with the number of conversations that have it, most used first."""
+        rows = self._conn.execute("SELECT tag, COUNT(*) FROM tags GROUP BY tag").fetchall()
+        return sorted(rows, key=lambda r: (-r[1], r[0].casefold()))
 
     def get(self, conversation_id: int) -> Conversation:
         row = self._conn.execute(
@@ -237,15 +260,62 @@ class Project:
         return _decode(row, tags)
 
     def conversations(self, statuses: str | Iterable[str] | None = None) -> Iterator[Conversation]:
-        tags: dict[int, set[str]] = {}
-        for cid, tag in self._conn.execute("SELECT conversation_id, tag FROM tags"):
-            tags.setdefault(cid, set()).add(tag)
+        tags = self._tag_map()
         where, params = _status_filter(statuses)
         rows = self._conn.execute(
             f"SELECT id, data_json, extra_json, status, archive_reason FROM conversations {where} {_ORDER}", params
         )
         for row in rows:
             yield _decode(row, tags.get(row[0], set()))
+
+    def search(
+        self, pattern: re.Pattern[str], roles: Iterable[str], ids: Iterable[int], limit: int = SEARCH_LIMIT
+    ) -> SearchResult:
+        """Find ``pattern`` in the text messages of the conversations ``ids`` (in
+        that order), only in messages whose role is in ``roles``. At most
+        ``limit`` matches are returned; the counts cover every match."""
+        roles = set(roles)
+        order = list(ids)
+        wanted = set(order)
+        mask = (1 << _FTS_SHIFT) - 1
+        found: dict[int, list[tuple[Match, str]]] = {}
+        for rowid, role, content in self._conn.execute("SELECT rowid, role, content FROM messages_fts ORDER BY rowid"):
+            cid = rowid >> _FTS_SHIFT
+            if cid not in wanted or role not in roles:
+                continue
+            spans = find_all(pattern, content)
+            if spans:
+                index = rowid & mask
+                found.setdefault(cid, []).extend((Match(cid, index, role, s, e), content) for s, e in spans)
+        matches: list[Match] = []
+        snippets: list[tuple[str, str, str]] = []
+        total = 0
+        conversation_ids = []
+        for cid in order:
+            hits = found.get(cid)
+            if not hits:
+                continue
+            conversation_ids.append(cid)
+            total += len(hits)
+            for match, content in hits[: max(0, limit - len(matches))]:
+                matches.append(match)
+                snippets.append(snippet(content, match.start, match.end))
+        return SearchResult(matches, total, conversation_ids, snippets)
+
+    def statuses(self, conversation_ids: Iterable[int]) -> dict[int, str]:
+        """Status of each of the given conversations (missing ids are left out)."""
+        wanted = set(conversation_ids)
+        return {cid: status for cid, status in self._conn.execute("SELECT id, status FROM conversations")
+                if cid in wanted}
+
+    def tags_of(self, conversation_ids: Iterable[int]) -> dict[int, set[str]]:
+        """Tags of each of the given conversations (untagged ones are left out)."""
+        wanted = set(conversation_ids)
+        return {cid: tags for cid, tags in self._tag_map().items() if cid in wanted}
+
+    def message_count(self) -> int:
+        """Number of text messages in the search index."""
+        return self._conn.execute("SELECT COUNT(*) FROM messages_fts").fetchone()[0]
 
     def validate_all(self) -> dict[int, list[Issue]]:
         return {c.id: issues for c in self.conversations() if (issues := validate(c))}
@@ -334,8 +404,28 @@ class Project:
             ),
         )
 
-    def add_tag(self, conversation_id: int, tag: str) -> None:
+    # Tags are case-insensitive: "Night" and "night" are one tag, spelled the way it
+    # was first used. _spelling() maps a name onto an existing tag.
+
+    def _spelling(self, tag: str, exclude: str | None = None) -> str:
         tag = _clean_tag(tag)
+        key = tag.casefold()
+        for (existing,) in self._conn.execute("SELECT DISTINCT tag FROM tags"):
+            if existing.casefold() == key and existing != exclude:
+                return existing
+        return tag
+
+    def tag_spelling(self, tag: str) -> str:
+        """How ``tag`` is spelled in this project (an existing tag's spelling wins)."""
+        return self._spelling(tag)
+
+    def _tag_ids(self, tag: str) -> list[int]:
+        return [r[0] for r in self._conn.execute(
+            "SELECT conversation_id FROM tags WHERE tag = ? ORDER BY conversation_id", (tag,)
+        )]
+
+    def add_tag(self, conversation_id: int, tag: str) -> None:
+        tag = self._spelling(tag)
         self._change(
             conversation_id,
             "tag",
@@ -345,7 +435,7 @@ class Project:
         )
 
     def remove_tag(self, conversation_id: int, tag: str) -> None:
-        tag = _clean_tag(tag)
+        tag = self._spelling(tag)
         self._change(
             conversation_id,
             "untag",
@@ -353,6 +443,87 @@ class Project:
                 "DELETE FROM tags WHERE conversation_id = ? AND tag = ?", (conversation_id, tag)
             ),
         )
+
+    # Bulk tag operations: each is one undo step (a "bulk.*" history group).
+    # They return the ids of the conversations that actually changed.
+
+    def tag_many(self, conversation_ids: Iterable[int], tag: str) -> list[int]:
+        tag = self._spelling(tag)
+        have = set(self._tag_ids(tag))
+        changed = [cid for cid in dict.fromkeys(conversation_ids) if cid not in have]
+        with self.batch():
+            for cid in changed:
+                self._change(cid, BULK_PREFIX + "tag", lambda cid=cid: self._conn.execute(
+                    "INSERT OR IGNORE INTO tags (conversation_id, tag) VALUES (?, ?)", (cid, tag)
+                ))
+        return changed
+
+    def untag_many(self, conversation_ids: Iterable[int], tag: str) -> list[int]:
+        tag = self._spelling(tag)
+        have = set(self._tag_ids(tag))
+        changed = [cid for cid in dict.fromkeys(conversation_ids) if cid in have]
+        with self.batch():
+            for cid in changed:
+                self._change(cid, BULK_PREFIX + "untag", lambda cid=cid: self._conn.execute(
+                    "DELETE FROM tags WHERE conversation_id = ? AND tag = ?", (cid, tag)
+                ))
+        return changed
+
+    def set_status_many(self, conversation_ids: Iterable[int], status: str, reason: str | None = None) -> list[int]:
+        """Set keep / archive / unreviewed on many conversations (one undo step,
+        history action ``bulk.<status>``). ``reason`` is kept only for archive.
+        Conversations that already have this status and reason are left alone."""
+        _check_status(status)
+        reason = ((reason or "").strip() or None) if status == ARCHIVE else None
+        ids = list(dict.fromkeys(conversation_ids))
+        current: dict[int, tuple[str, str | None]] = {}
+        for chunk in range(0, len(ids), 500):
+            part = ids[chunk:chunk + 500]
+            marks = ",".join("?" * len(part))
+            current.update((r[0], (r[1], r[2])) for r in self._conn.execute(
+                f"SELECT id, status, archive_reason FROM conversations WHERE id IN ({marks})", part
+            ))
+        changed = [cid for cid in ids if cid in current and current[cid] != (status, reason)]
+        with self.batch():
+            for cid in changed:
+                self._change(cid, BULK_PREFIX + status, lambda cid=cid: self._conn.execute(
+                    "UPDATE conversations SET status = ?, archive_reason = ?, updated_at = ? WHERE id = ?",
+                    (status, reason, _now(), cid),
+                ))
+        return changed
+
+    def has_tags(self) -> bool:
+        """Whether any conversation in the project has a tag."""
+        return self._conn.execute("SELECT EXISTS (SELECT 1 FROM tags)").fetchone()[0] == 1
+
+    def rename_tag(self, old: str, new: str) -> list[int]:
+        """Rename tag ``old`` everywhere. If ``new`` is another existing tag the two
+        merge. Changing only the case ("night" -> "Night") respells it."""
+        old = self._spelling(old)
+        new = self._spelling(new, exclude=old)
+        if new == old:
+            return []
+        ids = self._tag_ids(old)
+
+        def mutate(cid: int) -> None:
+            self._conn.execute("DELETE FROM tags WHERE conversation_id = ? AND tag = ?", (cid, old))
+            self._conn.execute("INSERT OR IGNORE INTO tags (conversation_id, tag) VALUES (?, ?)", (cid, new))
+
+        with self.batch():
+            for cid in ids:
+                self._change(cid, BULK_PREFIX + "rename_tag", lambda cid=cid: mutate(cid))
+        return ids
+
+    def delete_tag(self, tag: str) -> list[int]:
+        """Remove ``tag`` from every conversation (one undo step)."""
+        tag = self._spelling(tag)
+        ids = self._tag_ids(tag)
+        with self.batch():
+            for cid in ids:
+                self._change(cid, BULK_PREFIX + "delete_tag", lambda cid=cid: self._conn.execute(
+                    "DELETE FROM tags WHERE conversation_id = ? AND tag = ?", (cid, tag)
+                ))
+        return ids
 
     @property
     def can_undo(self) -> bool:

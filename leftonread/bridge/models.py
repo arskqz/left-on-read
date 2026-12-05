@@ -54,14 +54,20 @@ class ConversationListModel(QAbstractListModel):
         self._rows: list[_Row] = []
         self._row_of: dict[int, int] = {}
 
-    def reset(self, project: Project | None, statuses: Iterable[str] | None = None) -> None:
-        """Load the conversations with the given statuses (all if None).
+    def reset(
+        self, project: Project | None, statuses: Iterable[str] | None = None, ids: Iterable[int] | None = None
+    ) -> None:
+        """Load the conversations with the given statuses (all if None), or only
+        those in ``ids`` (a custom queue), in source order.
 
         The filter applies only here: a conversation whose status changes
         later stays in the list until the next reset, so a review pass does
         not shift rows under the user."""
         self.beginResetModel()
-        self._rows = [_row(c) for c in project.conversations(statuses)] if project is not None else []
+        wanted = set(ids) if ids is not None else None
+        self._rows = [
+            _row(c) for c in project.conversations(statuses) if wanted is None or c.id in wanted
+        ] if project is not None else []
         self._row_of = {r.conversation_id: i for i, r in enumerate(self._rows)}
         self.endResetModel()
 
@@ -123,6 +129,95 @@ class ConversationListModel(QAbstractListModel):
 
     def roleNames(self) -> dict[int, QByteArray]:
         return self._ROLE_NAMES
+
+
+class _SimpleListModel(QAbstractListModel):
+    """Read-only rows of plain dataclasses; subclasses list (role id, name, field)."""
+
+    _FIELDS: tuple[tuple[int, bytes, str], ...] = ()
+
+    def __init__(self, parent: QObject | None = None):
+        super().__init__(parent)
+        self._rows: list = []
+
+    def reset(self, rows: list) -> None:
+        self.beginResetModel()
+        self._rows = list(rows)
+        self.endResetModel()
+
+    def row(self, index: int):
+        return self._rows[index] if 0 <= index < len(self._rows) else None
+
+    def rows(self) -> list:
+        return list(self._rows)
+
+    def rowCount(self, parent: QModelIndex | QPersistentModelIndex = QModelIndex()) -> int:
+        return 0 if parent.isValid() else len(self._rows)
+
+    def data(self, index: QModelIndex | QPersistentModelIndex, role: int = Qt.ItemDataRole.DisplayRole):
+        if not index.isValid() or not 0 <= index.row() < len(self._rows):
+            return None
+        for role_id, _, name in self._FIELDS:
+            if role_id == role:
+                return getattr(self._rows[index.row()], name)
+        return None
+
+    def roleNames(self) -> dict[int, QByteArray]:
+        return {role_id: QByteArray(name) for role_id, name, _ in self._FIELDS}
+
+
+@dataclass(frozen=True)
+class ResultRow:
+    """A Finder result: one match, or one conversation when there is no search text
+    (``message_index`` -1, the preview text in ``before``)."""
+
+    conversation_id: int
+    message_index: int
+    role: str
+    before: str
+    hit: str
+    after: str
+    status: str
+    tags: tuple[str, ...] = ()
+
+    @property
+    def tag_list(self) -> list[str]:
+        return list(self.tags)
+
+
+class SearchResultModel(_SimpleListModel):
+    _U = Qt.ItemDataRole.UserRole
+    _FIELDS = (
+        (_U + 1, b"conversationId", "conversation_id"),
+        (_U + 2, b"messageIndex", "message_index"),
+        (_U + 3, b"role", "role"),
+        (_U + 4, b"before", "before"),
+        (_U + 5, b"hit", "hit"),
+        (_U + 6, b"after", "after"),
+        (_U + 7, b"status", "status"),
+        (_U + 8, b"tags", "tag_list"),
+    )
+
+
+@dataclass(frozen=True)
+class PreviewRow:
+    role: str
+    html: str  # escaped message text with the matches marked
+    has_match: bool
+
+
+class PreviewModel(_SimpleListModel):
+    _U = Qt.ItemDataRole.UserRole
+    _FIELDS = (
+        (_U + 1, b"role", "role"),
+        (_U + 2, b"html", "html"),
+        (_U + 3, b"hasMatch", "has_match"),
+    )
+
+
+def conversation_preview(conv: Conversation) -> str:
+    """The list preview of a conversation: its first user message, on one line."""
+    return _row(conv).preview
 
 
 @dataclass(frozen=True)

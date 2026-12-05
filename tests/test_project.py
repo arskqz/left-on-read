@@ -215,3 +215,121 @@ def test_open_rejects_non_projects(tmp_path):
         Project.open(junk)
     with pytest.raises(ProjectError):
         Project.open(tmp_path / "missing.dsproj")
+
+
+# -- tags ---------------------------------------------------------------------
+
+
+def test_tags_are_case_insensitive(project):
+    project.add_tag(1, "Night")
+    project.add_tag(2, "night")  # joins the existing spelling
+    assert project.get(2).tags == {"Night"}
+    project.remove_tag(1, "NIGHT")
+    assert project.get(1).tags == set()
+    assert project.tag_counts() == [("Night", 1)]
+
+
+def test_tag_counts_and_filter(project):
+    from leftonread.core.tags import parse_tag_filter
+
+    for cid in (1, 2, 3):
+        project.add_tag(cid, "night")
+    project.add_tag(2, "fix-later")
+    assert project.tag_counts() == [("night", 3), ("fix-later", 1)]
+    assert project.ids(tag_filter=parse_tag_filter("night AND NOT fix-later")) == [1, 3]
+    project.set_status(3, "keep")
+    assert project.ids("keep", parse_tag_filter("night")) == [3]
+
+
+def test_bulk_tag_ops_are_one_undo_step_each(project):
+    project.add_tag(1, "night")
+    assert project.tag_many([1, 2, 3, 2], "Night") == [2, 3]  # 1 already had it
+    assert project.last_change() == [(2, "bulk.tag"), (3, "bulk.tag")]
+    assert project.tag_counts() == [("night", 3)]
+
+    assert project.untag_many([3, 4], "night") == [3]
+    assert project.rename_tag("night", "evening") == [1, 2]
+    assert project.tag_counts() == [("evening", 2)]
+
+    project.add_tag(4, "late")
+    assert project.rename_tag("evening", "LATE") == [1, 2]  # merges into "late"
+    assert project.tag_counts() == [("late", 3)]
+    assert project.delete_tag("late") == [1, 2, 4]
+    assert project.tag_counts() == []
+
+    project.undo()  # delete
+    assert project.tag_counts() == [("late", 3)]
+    project.undo()  # merge
+    project.undo()  # add_tag(4, "late")
+    assert project.tag_counts() == [("evening", 2)]
+    project.undo()  # rename
+    project.undo()  # untag
+    assert project.tag_counts() == [("night", 3)]
+    project.undo()  # tag_many
+    assert project.tag_counts() == [("night", 1)]
+
+
+def test_set_status_many_is_one_bulk_step(project):
+    project.set_status(1, "keep")
+    assert project.set_status_many([1, 2, 3, 2, 99], "keep") == [2, 3]  # 1 already kept, 99 missing
+    assert project.last_change() == [(2, "bulk.keep"), (3, "bulk.keep")]
+    assert project.counts()["keep"] == 3
+
+    assert project.set_status_many([1, 2], "archive", " broken ") == [1, 2]
+    assert project.get(1).archive_reason == "broken"
+    assert project.set_status_many([1, 2], "archive", "broken") == []  # nothing differs
+    assert project.set_status_many([2], "archive", None) == [2]  # reason differs
+    assert project.set_status_many([1], "keep", "broken") == [1]
+    assert project.get(1).archive_reason is None  # reason only for archive
+
+    project.undo()
+    project.undo()
+    project.undo()  # the archive of 1 and 2
+    assert [project.get(c).status for c in (1, 2, 3)] == ["keep", "keep", "keep"]
+    project.undo()  # the bulk keep
+    assert [project.get(c).status for c in (1, 2, 3)] == ["keep", "unreviewed", "unreviewed"]
+    with pytest.raises(ValueError):
+        project.set_status_many([1], "maybe")
+
+
+def test_search(project):
+    from leftonread.core.search import SearchOptions, compile_search
+
+    def run(text, roles=("user", "assistant"), ids=None, limit=1000, **kw):
+        pattern = compile_search(SearchOptions(text, **kw))
+        return project.search(pattern, roles, project.ids() if ids is None else ids, limit)
+
+    result = run("light", roles=("user", "assistant", "system"))
+    assert result.total_matches == 6 and result.conversation_ids == [1, 2, 3, 4]
+    assert [(m.conversation_id, m.message_index) for m in result.matches[:3]] == [(1, 0), (2, 0), (3, 0)]
+    assert result.snippets[0][1] == "light"
+
+    assert run("light", whole_word=True, roles=("user", "assistant", "system")).conversation_ids == [3]
+    assert run("pip").conversation_ids == [1, 3]  # system turns are not searched
+    assert run("pip", ids=[3, 1]).conversation_ids == [3, 1]  # in the order given
+    assert run("pip", ids=[1]).total_matches == 1
+
+    capped = run("light", roles=("user", "assistant", "system"), limit=2)
+    assert len(capped.matches) == 2 and capped.total_matches == 6 and capped.truncated
+    assert len(capped.snippets) == 2
+
+    conv = project.get(2)
+    conv.messages[1].content = "Pip, any tea?"
+    project.update_conversation(conv)  # the search index follows edits
+    assert run("pip").conversation_ids == [1, 2, 3]
+    assert project.message_count() == 14
+    assert project.statuses([1, 99]) == {1: "unreviewed"}
+
+
+def test_has_tags(project):
+    assert not project.has_tags()
+    project.add_tag(1, "night")
+    assert project.has_tags()
+
+
+def test_rename_tag_can_respell(project):
+    project.tag_many([1, 2], "night")
+    assert project.rename_tag("night", "Night") == [1, 2]
+    assert project.tag_counts() == [("Night", 2)]
+    assert project.rename_tag("Night", "night ") == [1, 2]
+    assert project.rename_tag("night", "night") == []

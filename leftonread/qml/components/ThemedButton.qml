@@ -4,11 +4,13 @@ import ".."
 
 // Flat rounded button that follows the highlight colour.
 // Never takes focus, so clicking it does not steal focus from the list or an editor.
-// Sits straight on the window background, so its text follows that colour.
+// Text follows the colour it sits on: the window background by default, or
+// `surface` when placed on a panel.
 Button {
     id: control
 
-    readonly property color fg: Theme.textOn(settings.effectiveBackground)
+    property color surface: settings.effectiveBackground
+    readonly property color fg: Theme.textOn(surface)
 
     property bool accent: false
     property string tip: ""
@@ -30,7 +32,7 @@ Button {
         horizontalAlignment: Text.AlignHCenter
         verticalAlignment: Text.AlignVCenter
         elide: Text.ElideRight
-        color: !control.enabled ? Theme.fade(Theme.textDimOn(settings.effectiveBackground), 0.5)
+        color: !control.enabled ? Theme.fade(Theme.textDimOn(control.surface), 0.5)
              : (control.accent || control.checked) ? settings.highlightColor
              : control.fg
     }

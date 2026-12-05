@@ -3,7 +3,7 @@ import QtQuick.Controls
 import ".."
 
 // Which conversations the Review list shows; keep / archive / skip move through it.
-// Tag and Finder queues come with Phase 3.
+// "custom" is a snapshot made in Finder (Review these), shown only once one exists.
 ComboBox {
     id: root
 
@@ -12,7 +12,8 @@ ComboBox {
         { value: "unreviewed", label: qsTr("Unreviewed"), count: backend.counts.unreviewed },
         { value: "keep", label: qsTr("Kept"), count: backend.counts.keep },
         { value: "archive", label: qsTr("Archived (re-review)"), count: backend.counts.archive },
-    ]
+    ].concat(backend.customQueue.label
+             ? [{ value: "custom", label: backend.customQueue.label, count: backend.customQueue.count }] : [])
 
     objectName: "queueSelector"
     enabled: backend.hasProject

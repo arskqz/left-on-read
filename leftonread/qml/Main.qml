@@ -128,12 +128,24 @@ ApplicationWindow {
                 shortcut: StandardKey.Undo
                 enabled: backend.canUndo && !window.typing
                 onTriggered: {
-                    if (reviewScreen.editing) {
+                    if (window.mode === "finder") {
+                        backend.undoFinder()  // bulk changes only
+                    } else if (reviewScreen.editing) {
                         reviewScreen.undoEdit()  // edit mode: only this conversation's edits
                     } else {
                         reviewScreen.commit()
                         backend.undoReview()  // review actions only; stops at an edit
                     }
+                }
+            }
+            MenuSeparator {}
+            Action {
+                text: qsTr("&Find...")
+                shortcut: StandardKey.Find
+                enabled: backend.hasProject
+                onTriggered: {
+                    window.setMode("finder")
+                    finderScreen.focusSearch()
                 }
             }
         }
@@ -388,8 +400,10 @@ ApplicationWindow {
                 onToggleSidebar: window.sidebarOpen = !window.sidebarOpen
             }
             FinderScreen {
+                id: finderScreen
                 sidebarOpen: window.sidebarOpen
                 onToggleSidebar: window.sidebarOpen = !window.sidebarOpen
+                onReviewRequested: window.setMode("review")
             }
         }
     }

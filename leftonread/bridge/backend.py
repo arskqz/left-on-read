@@ -3,19 +3,23 @@
 from __future__ import annotations
 
 import copy
+import json
 from pathlib import Path
 
 from PySide6.QtCore import Property, QObject, QUrl, Signal, Slot
 
 from ..core.io import DatasetLoadError
 from ..core.model import ARCHIVE, ARCHIVE_REASONS, KEEP, ROLES, UNREVIEWED, USER, Conversation, Message, validate
-from ..core.project import PROJECT_SUFFIX, Project, ProjectError, SourceState
+from ..core.project import BULK_PREFIX, PROJECT_SUFFIX, Project, ProjectError, SourceState
 from ..core.schema import SchemaDetectionError, SchemaSpec
 from ..core.stats import conversation_stats
+from ..core.tags import TagFilterError, parse_tag_filter, quote_tag
+from .finder import Finder
 from .models import ConversationListModel, MessageListModel
 from .settings import AppSettings
 
 _EXPORT_STATUSES = {"all": None, "keep": KEEP, "archive": ARCHIVE}
+CUSTOM = "custom"
 
 # Review queues: which conversations the list shows, and which status
 # keep / archive / skip look for when moving on.
@@ -24,7 +28,31 @@ _QUEUES = {
     UNREVIEWED: ([UNREVIEWED], UNREVIEWED),
     KEEP: ([KEEP], KEEP),
     ARCHIVE: ([ARCHIVE], ARCHIVE),
+    CUSTOM: (None, UNREVIEWED),  # a snapshot of ids from Finder ("Review these")
 }
+
+# How undo hints and notes name a bulk operation (history action -> words).
+_BULK_LABELS = {
+    "bulk.tag": "tagging",
+    "bulk.untag": "untagging",
+    "bulk.rename_tag": "tag rename",
+    "bulk.delete_tag": "tag delete",
+    "bulk.keep": "keep",
+    "bulk.archive": "archive",
+    "bulk.unreviewed": "reset to unreviewed",
+    "bulk.replace": "replace",
+    "bulk.system_prompt": "system prompt apply",
+}
+
+
+def _bulk_label(last: list[tuple[int, str]]) -> str | None:
+    """Describe a history group if it is a bulk operation, else None."""
+    actions = [a for _, a in last if a.startswith(BULK_PREFIX)]
+    if not actions:
+        return None
+    n = len({cid for cid, _ in last})
+    what = _BULK_LABELS.get(actions[0], "bulk change")
+    return f"{what} in {n} conversation{'s' if n != 1 else ''}"
 
 
 class Backend(QObject):
@@ -45,6 +73,8 @@ class Backend(QObject):
         self._current_row = -1
         self._current: Conversation | None = None
         self._queue = "all"
+        self._custom: tuple[str, list[int]] | None = None  # label, ids of the custom queue
+        self._finder = Finder(self)
 
     # -- properties ----------------------------------------------------------
 
@@ -108,8 +138,16 @@ class Backend(QObject):
             "words": stats["words"],
             "chars": stats["chars"],
             "roles": [{"role": role, **counts} for role, counts in stats["roles"].items() if counts["messages"]],
-            "issues": [i.message for i in validate(conv)],
+            "issues": self._issues(conv),
         }
+
+    def _issues(self, conv: Conversation) -> list[str]:
+        """Validation warnings, plus "No tags" once the project uses tags at all
+        (a project that never tags shouldn't warn on every conversation)."""
+        issues = [i.message for i in validate(conv)]
+        if not conv.tags and self._project is not None and self._project.has_tags():
+            issues.append("No tags")
+        return issues
 
     def _can_undo(self) -> bool:
         return self._project is not None and self._project.can_undo
@@ -134,7 +172,23 @@ class Backend(QObject):
     def _archive_reasons(self) -> list[str]:
         return list(ARCHIVE_REASONS)
 
+    def _all_tags(self) -> list[dict]:
+        if self._project is None:
+            return []
+        return [{"name": name, "count": count} for name, count in self._project.tag_counts()]
+
+    def _custom_queue(self) -> dict:
+        if self._custom is None:
+            return {}
+        return {"label": self._custom[0], "count": len(self._custom[1])}
+
     queue = Property(str, _get_queue, notify=projectChanged)
+    allTags = Property("QVariantList", _all_tags, notify=stateChanged)
+    customQueue = Property("QVariantMap", _custom_queue, notify=projectChanged)
+    finder = Property(QObject, lambda self: self._finder, constant=True)
+    searchIndexSize = Property(
+        int, lambda self: self._project.message_count() if self._project else 0, notify=stateChanged
+    )
     archiveReasons = Property("QVariantList", _archive_reasons, constant=True)
 
     # -- project slots -------------------------------------------------------
@@ -224,16 +278,124 @@ class Backend(QObject):
     def setQueue(self, queue: str) -> None:
         """Show a review queue: all / unreviewed / keep / archive. Picking the
         current queue again reloads it (drops rows that no longer match)."""
-        if self._project is None or queue not in _QUEUES:
+        if self._project is None or queue not in _QUEUES or (queue == CUSTOM and self._custom is None):
             return
         current = self._current.id if self._current else None
         self._queue = queue
         self._project.set_ui_state("queue", queue)
-        self._model.reset(self._project, _QUEUES[queue][0])
+        self._reset_model()
         self._current_row = -1
         row = self._model.row_of(current) if current is not None else -1
         self._select(row if row >= 0 else self._first_row())
         self.projectChanged.emit()
+
+    # -- tags ----------------------------------------------------------------
+
+    @Slot(str)
+    def addTag(self, tag: str) -> None:
+        """Tag the current conversation (review scope undo)."""
+        conv = self._current
+        if self._project is None or conv is None or not tag.strip():
+            return
+        self._project.add_tag(conv.id, tag)
+        self._changed([conv.id])
+
+    @Slot(str)
+    def removeTag(self, tag: str) -> None:
+        conv = self._current
+        if self._project is None or conv is None or not tag.strip():
+            return
+        self._project.remove_tag(conv.id, tag)
+        self._changed([conv.id])
+
+    @Slot(str, str)
+    def renameTag(self, old: str, new: str) -> None:
+        """Rename (or merge into an existing tag) everywhere: one Finder undo step."""
+        if self._project is None or not old.strip() or not new.strip():
+            return
+        self._changed(self._project.rename_tag(old, new))
+
+    @Slot(str)
+    def deleteTag(self, tag: str) -> None:
+        if self._project is None or not tag.strip():
+            return
+        self._changed(self._project.delete_tag(tag))
+
+    @Slot(str, result=str)
+    def quoteTag(self, name: str) -> str:
+        """``name`` as written in a tag filter."""
+        return quote_tag(name)
+
+    @Slot(str, result=str)
+    def tagFilterError(self, expr: str) -> str:
+        """Why ``expr`` is not a valid tag filter, or "" if it is."""
+        try:
+            parse_tag_filter(expr)
+        except TagFilterError as e:
+            return str(e)
+        return ""
+
+    @Slot(str, result=int)
+    def tagFilterCount(self, expr: str) -> int:
+        """How many conversations match tag filter ``expr``; -1 if it is invalid."""
+        if self._project is None:
+            return 0
+        try:
+            return len(self._project.ids(tag_filter=parse_tag_filter(expr)))
+        except TagFilterError:
+            return -1
+
+    @Slot(str)
+    def reviewTagFilter(self, expr: str) -> None:
+        """Make the conversations matching tag filter ``expr`` the review queue."""
+        if self._project is None:
+            return
+        try:
+            tag_filter = parse_tag_filter(expr)
+        except TagFilterError as e:
+            self.message.emit(f"Invalid tag filter: {e}")
+            return
+        self.reviewIds(self._project.ids(tag_filter=tag_filter), f"Tags: {tag_filter.expression}")
+
+    @Slot(int)
+    def openConversation(self, conversation_id: int) -> None:
+        """Select a conversation for Review (from a Finder result). If the current
+        queue doesn't hold it, switch to "all" first."""
+        if self._project is None:
+            return
+        if self._model.row_of(conversation_id) < 0:
+            if self._queue == "all":
+                return  # doesn't exist
+            self.setQueue("all")
+        row = self._model.row_of(conversation_id)
+        if row >= 0:
+            self._select(row)
+
+    @property
+    def project(self) -> Project | None:
+        return self._project
+
+    def refreshIds(self, ids: list[int]) -> None:
+        """Refresh after a bulk change on ``ids`` (from Finder)."""
+        self._changed(ids)
+
+    def reviewIds(self, ids: list[int], label: str) -> None:
+        """Show ``ids`` as the custom review queue (a snapshot, kept across restarts)."""
+        if self._project is None:
+            return
+        self._custom = (label, list(ids))
+        self._project.set_ui_state("queue.label", label)
+        self._project.set_ui_state("queue.ids", json.dumps(self._custom[1]))
+        self.setQueue(CUSTOM)
+
+    def _changed(self, ids: list[int]) -> None:
+        """Refresh after tags (or other non-message data) changed on ``ids``."""
+        if not ids:
+            return
+        self._model.refresh(self._project, ids)
+        if self._current is not None and self._current.id in ids:
+            self._current = self._project.get(self._current.id)
+        self.stateChanged.emit()
 
     @Slot(int, str)
     def setArchiveReason(self, conversation_id: int, reason: str) -> None:
@@ -253,18 +415,50 @@ class Backend(QObject):
 
     @Slot()
     def undo(self) -> None:
+        """Undo the last change, whatever its scope (the UI uses the scoped slots)."""
         if self._project is None:
             return
-        before = {cid: self._turn_count(cid) for cid, _ in self._project.last_change()}
+        last = self._project.last_change()
+        bulk = _bulk_label(last)
+        before = {cid: self._turn_count(cid) for cid, _ in last}
         ids = self._project.undo()
         if not ids:
             return
         self._model.refresh(self._project, ids)  # drops rows of conversations that no longer exist
+        if bulk is not None:
+            # A bulk change spans many conversations: stay where the user is.
+            self._select(min(self._current_row, self._model.rowCount() - 1))
+            self.undoNote.emit(f"Undone: {bulk}")
+            return
         row = self._model.row_of(ids[0])
         self._select(row if row >= 0 else min(self._current_row, self._model.rowCount() - 1))
         note = self._undo_note(before)
         if note:
             self.undoNote.emit(note)
+
+    def _finder_hint(self, last: list[tuple[int, str]]) -> str | None:
+        bulk = _bulk_label(last)
+        if bulk is None:
+            return None
+        article = "an" if bulk[0] in "aeiou" else "a"
+        return f"Next undo is {article} {bulk}: switch to Finder (Ctrl+2), then Ctrl+Z"
+
+    @Slot()
+    def undoFinder(self) -> None:
+        """Undo in Finder: bulk operations only (tagging, tag rename / delete, ...).
+        Stops at review actions and edits, which are undone from Review."""
+        if self._project is None:
+            return
+        last = self._project.last_change()
+        if not last:
+            self.undoNote.emit("Nothing to undo")
+        elif _bulk_label(last) is not None:
+            self.undo()
+        elif any(action == "edit" for _, action in last):
+            cid = next(cid for cid, action in last if action == "edit")
+            self.undoNote.emit(f"Next undo is an edit in #{cid}: open it in Review, press E, then Ctrl+Z")
+        else:
+            self.undoNote.emit("Next undo is a review action: switch to Review (Ctrl+1), then Ctrl+Z")
 
     def _turn_count(self, conversation_id: int) -> int | None:
         """Number of turns, or None if the conversation doesn't exist."""
@@ -301,7 +495,7 @@ class Backend(QObject):
         if last and all(cid == conv.id and action == "edit" for cid, action in last):
             self.undo()
         else:
-            self.undoNote.emit("No more edits to undo in this conversation")
+            self.undoNote.emit(self._finder_hint(last) or "No more edits to undo in this conversation")
 
     @Slot()
     def undoReview(self) -> None:
@@ -312,6 +506,10 @@ class Backend(QObject):
         if self._project is None:
             return
         last = self._project.last_change()
+        hint = self._finder_hint(last)
+        if hint is not None:
+            self.undoNote.emit(hint)
+            return
         edited = [cid for cid, action in last if action == "edit"]
         if edited:
             self.undoNote.emit(f"Next undo is an edit in #{edited[0]}: open it and press E, then Ctrl+Z")
@@ -437,14 +635,39 @@ class Backend(QObject):
                 "Exports will contain the same data, but the formatting may differ."
             )
 
+    @staticmethod
+    def _load_custom(project: Project | None) -> tuple[str, list[int]] | None:
+        if project is None:
+            return None
+        label = project.ui_state("queue.label")
+        try:
+            ids = json.loads(project.ui_state("queue.ids") or "null")
+        except ValueError:
+            return None
+        if not label or not isinstance(ids, list) or not all(isinstance(i, int) for i in ids):
+            return None
+        return label, ids
+
+    def _reset_model(self) -> None:
+        """Load the list for the current queue."""
+        if self._queue == CUSTOM and self._custom is not None:
+            self._model.reset(self._project, None, self._custom[1])
+            # Drop ids of conversations that no longer exist (an undone "new conversation").
+            self._custom = (self._custom[0], [self._model.id_at(r) for r in range(self._model.rowCount())])
+        else:
+            self._model.reset(self._project, _QUEUES[self._queue][0])
+
     def _set_project(self, project: Project | None) -> None:
         if self._project is not None:
             self._project.close()
         self._project = project
         self._current_row = -1
         queue = project.ui_state("queue", "all") if project is not None else "all"
-        self._queue = queue if queue in _QUEUES else "all"
-        self._model.reset(project, _QUEUES[self._queue][0])
+        self._custom = self._load_custom(project)
+        if queue not in _QUEUES or (queue == CUSTOM and self._custom is None):
+            queue = "all"
+        self._queue = queue
+        self._reset_model()
         if project is not None:
             if self._settings is not None:
                 self._settings.add_recent(project.path)
