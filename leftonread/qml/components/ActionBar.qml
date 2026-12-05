@@ -16,6 +16,7 @@ RowLayout {
     signal archiveRequested()
     signal skipRequested()
     signal newRequested()
+    signal tagRequested()
 
     spacing: 8
 
@@ -47,9 +48,10 @@ RowLayout {
         onClicked: root.skipRequested()
     }
     ThemedButton {
-        text: qsTr("Tag")
-        enabled: false
-        tip: qsTr("Tagging arrives in Phase 3")
+        text: qsTr("Tag (T)")
+        enabled: root.hasConversation && !root.editing
+        tip: qsTr("Add or remove tags on this conversation")
+        onClicked: root.tagRequested()
     }
     ThemedButton {
         text: qsTr("New (N)")
@@ -83,13 +85,16 @@ RowLayout {
                         ["S", qsTr("Skip")],
                         ["↑ / ↓", qsTr("Previous / next conversation")],
                         ["N", qsTr("New conversation")],
+                        ["T", qsTr("Tags of this conversation")],
                         ["E / Ctrl+E", qsTr("Start / stop editing")],
                         ["Tab / ↑ ↓", qsTr("Next / previous turn (editing)")],
                         ["Shift+Enter", qsTr("Add turn below (editing)")],
                         ["Alt+↑ / Alt+↓", qsTr("Move turn up / down (editing)")],
                         ["1 – 4", qsTr("Archive reason (right after archiving)")],
                         ["Ctrl+D", qsTr("Delete turn (editing)")],
-                        ["Ctrl+Z", qsTr("Undo: keep / archive / new; edits only while editing")]
+                        ["Ctrl+Z", qsTr("Undo: review actions here, edits while editing, bulk changes in Finder")],
+                        ["Ctrl+F", qsTr("Search in Finder")],
+                        ["Ctrl+1 / Ctrl+2", qsTr("Review / Finder")]
                     ]
                     delegate: RowLayout {
                         required property var modelData

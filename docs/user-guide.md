@@ -4,8 +4,8 @@ Left on Read is a keyboard-first tool. Nearly everything has a key, and once you
 know a dozen of them a review pass goes quickly. This guide follows the same
 order as a real session: import, review, edit, export.
 
-> Finder (search, replace, tags, statistics) is a placeholder until Phase 3. The
-> buttons are there, but they are disabled.
+> Tags and search work now. Replace in Finder arrives in the next update, and word
+> statistics after that.
 
 ## 1. Concepts
 
@@ -14,7 +14,8 @@ order as a real session: import, review, edit, export.
 | **Source dataset** | Your `.json` / `.jsonl` file. It is **never modified**. Left on Read only reads it. |
 | **Project** (`.dsproj`) | A single file that holds a copy of the conversations plus your work: edits, keep/archive decisions, archive reasons and undo history. |
 | **Autosave** | Every decision and edit is written to the project immediately. There is no Save command. Close the app whenever you like, and it reopens at the same conversation. |
-| **Undo** | `Ctrl+Z` steps back through your changes, even after a restart. It has two scopes, so a stray press never reverts work you didn't mean to touch. **Outside edit mode** it undoes review actions (keep, archive, archive reason, New) and **stops at an edit**: a note tells you which conversation the edit is in. To undo that edit, open the conversation, press `E`, then `Ctrl+Z`. **In edit mode** it undoes only the open conversation's edits. A short note at the top of the conversation also appears when an undo restores a deleted turn, removes an added turn or removes a new conversation. |
+| **Undo** | `Ctrl+Z` steps back through your changes, even after a restart. There is one history, but each place only undoes its own kind of change, so a stray press never reverts work you didn't mean to touch. **Review** undoes review actions (keep, archive, archive reason, tags, New). **Edit mode** undoes only the open conversation's edits. **Finder** undoes bulk changes (tag rename, merge or delete, and later replace). When the next step belongs elsewhere, `Ctrl+Z` stops and a note says where to go, e.g. *"Next undo is an edit in #12: open it and press E, then Ctrl+Z"*. A note also appears when an undo restores a deleted turn, removes an added turn or a new conversation, or reverts a bulk change. |
+| **Tags** | Free-text labels on conversations (`night`, `fix-later`, …) for your own workflow. Case doesn't matter: `Night` and `night` are the same tag. They are never exported. |
 | **Export** | Writes a new dataset from the project, in **the same schema and formatting as the source**. Exports are always clean: no status, tags or reasons. |
 
 Supported schemas: Unsloth role/content, OpenAI `messages`, and ShareGPT
@@ -65,6 +66,11 @@ The dropdown above the list picks what you work through:
 | Unreviewed | not decided yet | unreviewed |
 | Kept | kept ones | kept (for a second pass) |
 | Archived (re-review) | archived ones | archived |
+| *Tags: …* (from Finder) | the conversations you picked in Finder | unreviewed |
+
+The last entry appears once you use **Review these** in Finder (see §5). It is a
+snapshot: it keeps the same conversations until you make a new one, and it
+survives closing the app.
 
 The list doesn't change while you work through it, so a conversation doesn't
 vanish the moment you decide on it. To refresh the list, pick the same queue again.
@@ -82,6 +88,21 @@ vanish the moment you decide on it. To refresh the list, pick the same queue aga
 Press `1` repetitive, `2` out of character, `3` broken or `4` other, or `Esc` for
 no reason. It closes by itself after a few seconds. Reasons stay in the project
 and are never exported.
+
+### Tags
+
+Press `T` (or **Tag**) to open the tags of the current conversation:
+
+- Type a name and press `Enter` to add it. Existing tags are suggested: `Tab`
+  completes the first suggestion, and `↑` / `↓` pick one.
+- Click a tag chip to remove it, or press `Backspace` in the empty field to remove the last one.
+- `Esc` closes the popup.
+
+Tags show as small coloured bars under each conversation in the list, and expand
+to their names when you hover. `Ctrl+Z` in Review undoes a tag change.
+
+Once a project uses tags, a conversation without any shows **No tags** under
+*Warnings* in the stats panel. It's a reminder, and nothing is blocked.
 
 ## 4. Editing
 
@@ -110,7 +131,80 @@ structured content) are shown read-only.
 **New conversation:** `N` (or **New**) adds a blank conversation with one empty
 user turn at the end of the list and opens it for editing. `Ctrl+Z` removes it again.
 
-## 5. Export
+## 5. Finder
+
+Finder (`Ctrl+2`, or `Ctrl+F` to jump straight into search) is for working on
+**sets** of conversations:
+
+- **Left:** the same conversation list as in Review.
+- **Centre:** the tools. You build a set there and act on it.
+- **Right:** information only: dataset counts, the number of tags, and the search
+  index status.
+
+### Build a set
+
+The set is what matches **all** of these at once:
+
+| Field | What it does |
+|---|---|
+| **Search** | Text to find. Results update as you type. By default it ignores case and also finds the text inside longer words (`night` finds *tonight*). |
+| `Aa` / `\b` / `.*` | Match case / whole words only / regular expression. A broken regex shows a warning instead of results. |
+| **In** user / assistant / system | Which turns to search. System turns are off by default because the system prompt is usually the same everywhere. |
+| Status | All, unreviewed, kept or archived. |
+| **Tags** | A tag filter (see below). Clicking a tag in the tag column puts it here. |
+
+With search text, the results list has **one row per match**, with the matched text
+highlighted. Each row starts with a status dot and the conversation number, then
+its tags as colour dots. Hover over the dots to see the tag names. The count reads *37 matches in 12 conversations*. With no search text,
+the list has one row per conversation. At most 1000 rows are shown, but the
+counts are always complete.
+
+**Tag filter:**
+
+| Filter | Matches |
+|---|---|
+| `night` | conversations tagged *night* |
+| `night AND NOT fix-later` | *night*, but not *fix-later* |
+| `night fix-later` | both (a space means AND) |
+| `night OR evening` | either |
+| `(night OR evening) AND NOT done` | parentheses group |
+| `"calendar gag"` | a tag with spaces (use quotes) |
+
+### Look at the results
+
+Click a result (or press `↓` / `Enter` in a field to move into the list, then
+`↑` / `↓`) to **preview** its conversation below the list, with every match
+marked. `Enter` or a double-click **opens it in Review**. If the current queue
+doesn't contain it, the queue switches to *All*. `Esc` goes back to the search field.
+
+### Act on the set
+
+| Button | Does |
+|---|---|
+| **Review these** | Turns the set into a review queue ("Search: … · Tags: …") and switches to Review. |
+| **Tag all…** | Adds a tag to every conversation in the set. |
+| **Keep all… / Archive all…** | Marks the whole set kept or archived. Archive all can also set a reason. Shown **only for a tag set with no search text**: to keep or archive search results, tag them first, then filter by that tag. |
+
+All of these are one step that `Ctrl+Z` **in Finder** undoes.
+
+**Rename, merge or delete a tag:** right-click it in the tag column. Renaming to the
+name of another tag **merges** them, and the dialog warns you first. `Ctrl+Z` in
+Finder undoes these too.
+
+### Ways to use tags
+
+1. **Review a subset.** Say a fine-tuned character always thinks it's night.
+   Search `night`, **Tag all…** `night`, then **Review these** to review only
+   those. Keep and archive leave the tag in place. Remove it with `T`
+   for one conversation, or with right-click → **Delete** for all of them.
+2. **Act on a topic.** Don't want any `love` conversations? Search for them, **Tag
+   all…** `love`, clear the search, click the tag, then **Archive all…**.
+3. **Notes while reviewing.** Press `T` and add your own tags (`fix-later`,
+   `calendar-gag`, …).
+
+Replace (`Ctrl+H`) comes in the next update.
+
+## 6. Export
 
 *File → Export all… / Export kept… / Export archived…* writes a new file:
 
@@ -121,7 +215,7 @@ user turn at the end of the list and opens it for editing. `Ctrl+Z` removes it a
 A common workflow: review everything, then export **kept** as your training set
 and **archived** as a record of what was removed.
 
-## 6. Appearance
+## 7. Appearance
 
 *View → Appearance*:
 
@@ -134,7 +228,7 @@ and **archived** as a record of what was removed.
 
 The background is either a colour or a backdrop, never both.
 
-## 7. Command-line check
+## 8. Command-line check
 
 ```sh
 uv run leftonread check path/to/dataset.json
@@ -144,7 +238,7 @@ This prints the detected schema and formatting, the conversation count and the
 validation warnings, and verifies that import → export reproduces the file
 byte for byte. Exit codes: 0 = identical, 2 = it differs, 1 = it couldn't be read.
 
-## 8. Troubleshooting
+## 9. Troubleshooting
 
 | Symptom | What it means |
 |---|---|
@@ -158,7 +252,7 @@ byte for byte. Exit codes: 0 = identical, 2 = it differs, 1 = it couldn't be rea
 | Where | Key | Action |
 |---|---|---|
 | Anywhere | `Ctrl+N` / `Ctrl+O` | New project / open project |
-| | `Ctrl+Z` | Undo: review actions outside edit mode, this conversation's edits inside it |
+| | `Ctrl+Z` | Undo: review actions in Review, this conversation's edits in edit mode, bulk changes in Finder |
 | | `Ctrl+1` / `Ctrl+2` | Review / Finder |
 | | `Ctrl+B` | Toggle sidebar |
 | | `Ctrl+Q` (Linux) | Quit; on Windows use *File → Quit* or close the window |
@@ -166,6 +260,12 @@ byte for byte. Exit codes: 0 = identical, 2 = it differs, 1 = it couldn't be rea
 | | `↑` / `↓` | Previous / next conversation |
 | | `N` | New conversation |
 | | `E` or `Ctrl+E` | Start editing |
+| | `T` | Tags of this conversation |
+| Tag popup | `Enter` / `Tab` / `↑` `↓` | Add / complete / pick a suggestion |
+| | `Backspace` (empty field), `Esc` | Remove last tag, close |
+| | `Ctrl+F` | Search in Finder |
+| Finder | `Enter` / `↓` in a field | Move into the results |
+| | `↑` / `↓`, `Enter`, `Esc` | Pick a result (preview), open it in Review, back to the search field |
 | After archiving | `1`–`4`, `Esc` | Archive reason, or none |
 | Editing | `Tab` / `Shift+Tab`, `↑` `↓` at the edges | Move between turns |
 | | `Shift+Enter` (or `Ctrl+Enter`) | Add the next turn below |

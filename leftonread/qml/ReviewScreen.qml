@@ -95,6 +95,7 @@ RowLayout {
     Shortcut { sequences: ["A", "Left"]; enabled: root.reviewKeys; onActivated: root.archive() }
     Shortcut { sequence: "S"; enabled: root.reviewKeys; onActivated: root.skip() }
     Shortcut { sequence: "E"; enabled: root.reviewKeys; onActivated: root.setEditing(true) }
+    Shortcut { sequence: "T"; enabled: root.reviewKeys; onActivated: tagPopup.open() }
     Shortcut { sequence: "Up"; enabled: root.reviewKeys; onActivated: root.move(-1) }
     Shortcut { sequence: "Down"; enabled: root.reviewKeys; onActivated: root.move(1) }
     // Also works when the queue is empty, so not tied to reviewKeys.
@@ -200,8 +201,14 @@ RowLayout {
                 anchors.top: parent.top
                 anchors.topMargin: 14
             }
+            TagPopup {
+                id: tagPopup
+                x: (parent.width - width) / 2
+                y: Math.max(20, (parent.height - height) / 3)
+            }
             Connections {
                 target: backend
+                enabled: root.visible
                 function onArchived(id) { reasonToast.show(id) }
                 function onUndoNote(text) { undoToast.show(text) }
                 function onProjectChanged() {
@@ -221,6 +228,7 @@ RowLayout {
             onKeepRequested: root.keep()
             onArchiveRequested: root.archive()
             onSkipRequested: root.skip()
+            onTagRequested: { root.commit(); tagPopup.open() }
         }
     }
 
