@@ -13,18 +13,12 @@ ApplicationWindow {
     title: backend.hasProject ? backend.title + " - Left on Read" : "Left on Read"
     color: settings.backgroundColor
 
-    property string mode: "review"  // review | finder
+    property string mode: "review"  // review | finder | settings
     property bool sidebarOpen: true
-    property string exportWhich: "all"
 
     readonly property bool typing: {
         const item = activeFocusItem
         return item !== null && item.cursorPosition !== undefined && !item.readOnly
-    }
-
-    function startExport(which) {
-        exportWhich = which
-        exportDialog.open()
     }
 
     function setMode(newMode) {
@@ -99,19 +93,15 @@ ApplicationWindow {
             }
             MenuSeparator {}
             Action {
-                text: qsTr("Export &all...")
+                text: qsTr("&Export...")
                 enabled: backend.hasProject
-                onTriggered: window.startExport("all")
+                onTriggered: exportOptions.ask()
             }
+            MenuSeparator {}
             Action {
-                text: qsTr("Export &kept...")
-                enabled: backend.hasProject
-                onTriggered: window.startExport("keep")
-            }
-            Action {
-                text: qsTr("Export a&rchived...")
-                enabled: backend.hasProject
-                onTriggered: window.startExport("archive")
+                text: qsTr("&Settings...")
+                shortcut: "Ctrl+,"
+                onTriggered: window.setMode("settings")
             }
             MenuSeparator {}
             Action {
@@ -128,8 +118,8 @@ ApplicationWindow {
                 shortcut: StandardKey.Undo
                 enabled: backend.canUndo && !window.typing
                 onTriggered: {
-                    if (window.mode === "finder") {
-                        backend.undoFinder()  // bulk changes only
+                    if (window.mode !== "review") {
+                        backend.undoFinder()  // Finder and Settings: bulk changes only
                     } else if (reviewScreen.editing) {
                         reviewScreen.undoEdit()  // edit mode: only this conversation's edits
                     } else {
@@ -146,6 +136,15 @@ ApplicationWindow {
                 onTriggered: {
                     window.setMode("finder")
                     finderScreen.focusSearch()
+                }
+            }
+            Action {
+                text: qsTr("&Replace...")
+                shortcut: "Ctrl+H"
+                enabled: backend.hasProject
+                onTriggered: {
+                    window.setMode("finder")
+                    finderScreen.focusReplace()
                 }
             }
         }
@@ -169,6 +168,13 @@ ApplicationWindow {
                 shortcut: "Ctrl+2"
                 onTriggered: window.setMode("finder")
             }
+            Action {
+                text: qsTr("S&ettings")
+                checkable: true
+                checked: window.mode === "settings"
+                shortcut: "Ctrl+3"
+                onTriggered: window.setMode("settings")
+            }
             MenuSeparator {}
             Action {
                 text: qsTr("Show &sidebar")
@@ -176,55 +182,6 @@ ApplicationWindow {
                 checked: window.sidebarOpen
                 shortcut: "Ctrl+B"
                 onTriggered: window.sidebarOpen = !window.sidebarOpen
-            }
-            MenuSeparator {}
-            Menu {
-                title: qsTr("&Appearance")
-                Action {
-                    text: qsTr("&Background colour...")
-                    onTriggered: backgroundDialog.open()
-                }
-                Action {
-                    text: qsTr("&Highlight colour...")
-                    onTriggered: highlightDialog.open()
-                }
-                Menu {
-                    id: backdropMenu
-                    title: qsTr("Back&drop")
-
-                    MenuItem {
-                        text: qsTr("None")
-                        checkable: true
-                        checked: settings.backdrop === ""
-                        onTriggered: settings.setBackdrop("")
-                    }
-                    Instantiator {
-                        model: settings.backdrops
-                        delegate: MenuItem {
-                            required property string modelData
-                            text: decodeURIComponent(modelData.substring(modelData.lastIndexOf("/") + 1))
-                            checkable: true
-                            checked: settings.backdrop === modelData
-                            onTriggered: settings.setBackdrop(modelData)
-                        }
-                        onObjectAdded: (index, object) => backdropMenu.insertItem(index + 1, object)
-                        onObjectRemoved: (index, object) => backdropMenu.removeItem(object)
-                    }
-                    MenuSeparator {}
-                    Action {
-                        text: qsTr("Open backdrops folder")
-                        onTriggered: settings.openBackdropsFolder()
-                    }
-                    Action {
-                        text: qsTr("Reload backdrops")
-                        onTriggered: settings.reloadBackdrops()
-                    }
-                }
-                MenuSeparator {}
-                Action {
-                    text: qsTr("&Reset to defaults")
-                    onTriggered: settings.resetAppearance()
-                }
             }
         }
     }
@@ -264,22 +221,89 @@ ApplicationWindow {
         nameFilters: [qsTr("Datasets (*.json *.jsonl)"), qsTr("All files (*)")]
         onAccepted: {
             reviewScreen.commit()
-            backend.exportTo(selectedFile, window.exportWhich)
+            backend.exportTo(selectedFile, exportOptions.which, exportOptions.expr)
         }
     }
 
-    ColorDialog {
-        id: backgroundDialog
-        title: qsTr("Background colour")
-        selectedColor: settings.backgroundColor
-        onAccepted: settings.setBackgroundColor(selectedColor)
-    }
+    // What to export: a status and an optional tag filter, then the file.
+    Dialog {
+        id: exportOptions
+        objectName: "exportOptions"
+        property string which: "keep"
+        readonly property string expr: exportTags.text.trim()
+        readonly property string filterError: expr === "" ? "" : backend.tagFilterError(expr)
+        readonly property int count: {
+            backend.counts  // re-count when the data changes
+            return backend.hasProject && filterError === "" ? backend.exportCount(which, expr) : 0
+        }
 
-    ColorDialog {
-        id: highlightDialog
-        title: qsTr("Highlight colour")
-        selectedColor: settings.highlightColor
-        onAccepted: settings.setHighlightColor(selectedColor)
+        function ask() {
+            reviewScreen.commit()
+            open()
+            exportTags.forceActiveFocus()
+        }
+
+        title: qsTr("Export")
+        modal: true
+        anchors.centerIn: parent
+        footer: DialogButtonBox {
+            Button {
+                text: qsTr("Choose file…")
+                enabled: exportOptions.count > 0
+                DialogButtonBox.buttonRole: DialogButtonBox.AcceptRole
+            }
+            Button {
+                text: qsTr("Cancel")
+                DialogButtonBox.buttonRole: DialogButtonBox.RejectRole
+            }
+        }
+        onAccepted: exportDialog.open()
+
+        GridLayout {
+            columns: 2
+            columnSpacing: 12
+            rowSpacing: 8
+
+            Label { text: qsTr("Status") }
+            RowLayout {
+                spacing: 4
+                Repeater {
+                    model: [["keep", qsTr("Kept")], ["archive", qsTr("Archived")], ["all", qsTr("All")]]
+                    delegate: RadioButton {
+                        required property var modelData
+                        text: modelData[1]
+                        checked: exportOptions.which === modelData[0]
+                        focusPolicy: Qt.NoFocus
+                        onClicked: exportOptions.which = modelData[0]
+                    }
+                }
+            }
+            Label { text: qsTr("Tags") }
+            TextField {
+                id: exportTags
+                objectName: "exportTags"
+                placeholderText: qsTr("Optional, e.g. night AND NOT fix-later")
+                Layout.preferredWidth: 300
+                onAccepted: if (exportOptions.count > 0) exportOptions.accept()
+            }
+            Item { implicitWidth: 1 }
+            Label {
+                objectName: "exportCount"
+                text: exportOptions.filterError !== "" ? qsTr("Tag filter: %1").arg(exportOptions.filterError)
+                    : qsTr("%n conversation(s)", "", exportOptions.count)
+                color: exportOptions.filterError !== "" ? Theme.warning : Theme.textDim
+                wrapMode: Text.Wrap
+                Layout.preferredWidth: 300
+            }
+            Item { implicitWidth: 1 }
+            Label {
+                text: qsTr("Same schema and formatting as the source. Tags, status and reasons are never written.")
+                color: Theme.textDim
+                font.pixelSize: 11
+                wrapMode: Text.Wrap
+                Layout.preferredWidth: 300
+            }
+        }
     }
 
     Dialog {
@@ -354,7 +378,7 @@ ApplicationWindow {
                 spacing: 4
 
                 Repeater {
-                    model: [["review", qsTr("Review")], ["finder", qsTr("Finder")]]
+                    model: [["review", qsTr("Review")], ["finder", qsTr("Finder")], ["settings", qsTr("Settings")]]
                     delegate: Rectangle {
                         id: tab
                         required property var modelData
@@ -386,7 +410,7 @@ ApplicationWindow {
         StackLayout {
             Layout.fillWidth: true
             Layout.fillHeight: true
-            currentIndex: !backend.hasProject ? 0 : window.mode === "review" ? 1 : 2
+            currentIndex: window.mode === "settings" ? 3 : !backend.hasProject ? 0 : window.mode === "review" ? 1 : 2
 
             StartScreen {
                 sidebarOpen: window.sidebarOpen
@@ -404,6 +428,10 @@ ApplicationWindow {
                 sidebarOpen: window.sidebarOpen
                 onToggleSidebar: window.sidebarOpen = !window.sidebarOpen
                 onReviewRequested: window.setMode("review")
+            }
+            SettingsScreen {
+                id: settingsScreen
+                onCloseRequested: window.setMode("review")
             }
         }
     }

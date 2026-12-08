@@ -9,13 +9,25 @@ from pathlib import Path
 from PySide6.QtCore import Property, QObject, QUrl, Signal, Slot
 
 from ..core.io import DatasetLoadError
-from ..core.model import ARCHIVE, ARCHIVE_REASONS, KEEP, ROLES, UNREVIEWED, USER, Conversation, Message, validate
+from ..core.model import (
+    ARCHIVE,
+    ARCHIVE_REASONS,
+    KEEP,
+    ROLES,
+    SYSTEM,
+    UNREVIEWED,
+    USER,
+    Conversation,
+    Message,
+    validate,
+)
 from ..core.project import BULK_PREFIX, PROJECT_SUFFIX, Project, ProjectError, SourceState
 from ..core.schema import SchemaDetectionError, SchemaSpec
 from ..core.stats import conversation_stats
 from ..core.tags import TagFilterError, parse_tag_filter, quote_tag
 from .finder import Finder
 from .models import ConversationListModel, MessageListModel
+from .project_settings import ProjectSettings
 from .settings import AppSettings
 
 _EXPORT_STATUSES = {"all": None, "keep": KEEP, "archive": ARCHIVE}
@@ -75,6 +87,7 @@ class Backend(QObject):
         self._queue = "all"
         self._custom: tuple[str, list[int]] | None = None  # label, ids of the custom queue
         self._finder = Finder(self)
+        self._project_settings = ProjectSettings(self)
 
     # -- properties ----------------------------------------------------------
 
@@ -186,6 +199,7 @@ class Backend(QObject):
     allTags = Property("QVariantList", _all_tags, notify=stateChanged)
     customQueue = Property("QVariantMap", _custom_queue, notify=projectChanged)
     finder = Property(QObject, lambda self: self._finder, constant=True)
+    projectSettings = Property(QObject, lambda self: self._project_settings, constant=True)
     searchIndexSize = Property(
         int, lambda self: self._project.message_count() if self._project else 0, notify=stateChanged
     )
@@ -228,17 +242,34 @@ class Backend(QObject):
         elif state is SourceState.MISSING:
             self.message.emit(f"The source file was not found at {project.source_path}.")
 
-    @Slot(QUrl, str)
-    def exportTo(self, url: QUrl, which: str) -> None:
-        if self._project is None:
+    @Slot(QUrl, str, str)
+    def exportTo(self, url: QUrl, which: str, tagExpr: str) -> None:
+        """Export the conversations with status ``which`` (all / keep / archive)
+        that match tag filter ``tagExpr`` (everything if empty)."""
+        if self._project is None or which not in _EXPORT_STATUSES:
             return
         path = Path(url.toLocalFile())
         try:
-            count = self._project.export(path, _EXPORT_STATUSES[which])
+            tag_filter = parse_tag_filter(tagExpr) if tagExpr.strip() else None
+            count = self._project.export(path, _EXPORT_STATUSES[which], tag_filter)
+        except TagFilterError as e:
+            self.message.emit(f"Export failed: invalid tag filter: {e}")
+            return
         except (ProjectError, OSError) as e:
             self.message.emit(f"Export failed: {e}")
             return
         self.message.emit(f"Exported {count} conversations to {path.name}.")
+
+    @Slot(str, str, result=int)
+    def exportCount(self, which: str, tagExpr: str) -> int:
+        """How many conversations Export would write; -1 if the tag filter is invalid."""
+        if self._project is None or which not in _EXPORT_STATUSES:
+            return 0
+        try:
+            tag_filter = parse_tag_filter(tagExpr) if tagExpr.strip() else None
+        except TagFilterError:
+            return -1
+        return len(self._project.ids(_EXPORT_STATUSES[which], tag_filter))
 
     @Slot()
     def close(self) -> None:
@@ -268,10 +299,15 @@ class Backend(QObject):
 
     @Slot()
     def newConversation(self) -> None:
-        """Add a blank conversation (one empty user turn) at the end and select it."""
+        """Add a blank conversation (one empty user turn) at the end and select it.
+        While the project system prompt is on, it starts with that prompt."""
         if self._project is None:
             return
-        cid = self._project.add_conversation(Conversation(messages=[Message(USER, "")]))
+        messages = [Message(USER, "")]
+        prompt = self._project.system_prompt()
+        if self._project.system_prompt_enabled() and prompt:
+            messages.insert(0, Message(SYSTEM, prompt))
+        cid = self._project.add_conversation(Conversation(messages=messages))
         self._select(self._model.append(self._project, cid))
 
     @Slot(str)
@@ -389,12 +425,13 @@ class Backend(QObject):
         self.setQueue(CUSTOM)
 
     def _changed(self, ids: list[int]) -> None:
-        """Refresh after tags (or other non-message data) changed on ``ids``."""
+        """Refresh after ``ids`` changed (tags, status, or messages from a bulk replace)."""
         if not ids:
             return
         self._model.refresh(self._project, ids)
         if self._current is not None and self._current.id in ids:
             self._current = self._project.get(self._current.id)
+            self._messages.update(self._current, validate(self._current))
         self.stateChanged.emit()
 
     @Slot(int, str)
@@ -549,6 +586,19 @@ class Backend(QObject):
             return
         edited = copy.deepcopy(conv)
         edited.messages.insert(index, Message(role, ""))
+        self._save_edit(edited)
+
+    @Slot()
+    def addSystemTurn(self) -> None:
+        """Give the current conversation a system turn at the top (undoable edit),
+        filled with the project system prompt, else the data's most common one.
+        Does nothing if it already starts with a system turn."""
+        conv = self._current
+        if self._project is None or conv is None or (conv.messages and conv.messages[0].role == SYSTEM):
+            return
+        text = self._project.system_prompt() or self._project.common_system_prompt() or ""
+        edited = copy.deepcopy(conv)
+        edited.messages.insert(0, Message(SYSTEM, text))
         self._save_edit(edited)
 
     @Slot(int, int)

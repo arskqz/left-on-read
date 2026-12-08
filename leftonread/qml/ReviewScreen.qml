@@ -73,6 +73,14 @@ RowLayout {
     }
     function insertTurn(index, role) {
         commit()
+        if (role === "system") {
+            // A system turn always goes first, pre-filled with the project's prompt,
+            // and is shown so it can be read and edited.
+            backend.addSystemTurn()
+            messageView.showSystem = true
+            Qt.callLater(() => messageView.focusTurn(0, 1, false))
+            return
+        }
         backend.insertMessage(index, role)
         Qt.callLater(() => messageView.focusTurn(index, 1, false))
     }

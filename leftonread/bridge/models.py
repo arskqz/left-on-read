@@ -6,7 +6,16 @@ import json
 from collections.abc import Iterable
 from dataclasses import dataclass
 
-from PySide6.QtCore import QAbstractListModel, QByteArray, QModelIndex, QObject, QPersistentModelIndex, Qt
+from PySide6.QtCore import (
+    Property,
+    QAbstractListModel,
+    QByteArray,
+    QModelIndex,
+    QObject,
+    QPersistentModelIndex,
+    Qt,
+    Signal,
+)
 
 from ..core.model import SYSTEM, USER, Conversation, Issue
 from ..core.project import Project
@@ -148,6 +157,12 @@ class _SimpleListModel(QAbstractListModel):
     def row(self, index: int):
         return self._rows[index] if 0 <= index < len(self._rows) else None
 
+    def set_row(self, index: int, row) -> None:
+        if 0 <= index < len(self._rows) and self._rows[index] != row:
+            self._rows[index] = row
+            model_index = self.index(index)
+            self.dataChanged.emit(model_index, model_index)
+
     def rows(self) -> list:
         return list(self._rows)
 
@@ -179,10 +194,18 @@ class ResultRow:
     after: str
     status: str
     tags: tuple[str, ...] = ()
+    start: int = -1  # match span in the message (-1 for a conversation row)
+    end: int = -1
+    replacement: str = ""  # what replace would put in place of ``hit``
+    checked: bool = True  # included when replacing
 
     @property
     def tag_list(self) -> list[str]:
         return list(self.tags)
+
+    @property
+    def key(self) -> tuple[int, int, int, int]:
+        return (self.conversation_id, self.message_index, self.start, self.end)
 
 
 class SearchResultModel(_SimpleListModel):
@@ -196,6 +219,8 @@ class SearchResultModel(_SimpleListModel):
         (_U + 6, b"after", "after"),
         (_U + 7, b"status", "status"),
         (_U + 8, b"tags", "tag_list"),
+        (_U + 9, b"replacement", "replacement"),
+        (_U + 10, b"included", "checked"),
     )
 
 
@@ -246,6 +271,8 @@ def _message_rows(conversation: Conversation | None, issues: Iterable[Issue]) ->
 class MessageListModel(QAbstractListModel):
     """The messages of the selected conversation."""
 
+    firstRoleChanged = Signal()
+
     RoleRole = Qt.ItemDataRole.UserRole + 1
     ContentRole = Qt.ItemDataRole.UserRole + 2
     EditableRole = Qt.ItemDataRole.UserRole + 3
@@ -266,6 +293,10 @@ class MessageListModel(QAbstractListModel):
         self.beginResetModel()
         self._rows = _message_rows(conversation, issues)
         self.endResetModel()
+        self.firstRoleChanged.emit()
+
+    # Role of the first turn ("" when there is none): edit mode offers "+ system" only without one.
+    firstRole = Property(str, lambda self: self._rows[0].role if self._rows else "", notify=firstRoleChanged)
 
     def update(self, conversation: Conversation, issues: Iterable[Issue] = ()) -> None:
         """Refresh after an edit. Keeps delegates alive when the shape is unchanged,
@@ -279,6 +310,8 @@ class MessageListModel(QAbstractListModel):
         for i in changed:
             index = self.index(i)
             self.dataChanged.emit(index, index)
+        if 0 in changed:
+            self.firstRoleChanged.emit()
 
     def rowCount(self, parent: QModelIndex | QPersistentModelIndex = QModelIndex()) -> int:
         return 0 if parent.isValid() else len(self._rows)

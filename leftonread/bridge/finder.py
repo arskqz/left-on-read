@@ -1,7 +1,8 @@
-"""Finder's set builder: search text ∩ status ∩ tag filter, and actions on the set."""
+"""Finder's set builder: search text ∩ status ∩ tag filter, actions on the set, and replace."""
 
 from __future__ import annotations
 
+import dataclasses
 import html
 import json
 import re
@@ -12,7 +13,15 @@ from PySide6.QtCore import Property, QObject, Signal, Slot
 
 from ..core.model import ARCHIVE, KEEP, ROLES, STATUSES, UNREVIEWED
 from ..core.project import SEARCH_LIMIT
-from ..core.search import DEFAULT_ROLES, SearchError, SearchOptions, compile_search, find_all
+from ..core.search import (
+    DEFAULT_ROLES,
+    Replacer,
+    SearchError,
+    SearchOptions,
+    compile_replacement,
+    compile_search,
+    find_all,
+)
 from ..core.tags import TagFilterError, parse_tag_filter
 from .models import PreviewModel, PreviewRow, ResultRow, SearchResultModel, conversation_preview
 
@@ -56,6 +65,12 @@ class Finder(QObject):
         self._colors = ("#01FFFF", "#000000")
         self._active = False
         self._dirty = False
+        # Replace (Ctrl+H): the replacement, and the matches the user unchecked
+        # (keys: conversation id, message index, start, end).
+        self._replace_active = False
+        self._replace_text = ""
+        self._replacer: Replacer | None = None
+        self._unchecked: set[tuple[int, int, int, int]] = set()
         backend.stateChanged.connect(self._on_state_changed)
         backend.projectChanged.connect(self._on_project_changed)
 
@@ -83,9 +98,20 @@ class Finder(QObject):
     previewId = Property(int, lambda self: self._preview_id, notify=previewChanged)
     previewFocus = Property(int, lambda self: self._preview_focus, notify=previewChanged)
     limit = Property(int, lambda self: SEARCH_LIMIT, constant=True)
+    replaceActive = Property(bool, lambda self: self._replace_active, notify=changed)
+    # Matches Apply would replace: every match, minus the unchecked ones.
+    replaceCount = Property(int, lambda self: self._replace_count(), notify=changed)
+    canReplace = Property(bool, lambda self: self._can_replace(), notify=changed)
     # True while Finder is on screen: data changes then re-run the search at once,
     # otherwise they only mark it stale (Review's keep/archive loop stays cheap).
     active = Property(bool, _get_active, _set_active, notify=changed)
+
+    def _replace_count(self) -> int:
+        return max(0, self._match_count - len(self._unchecked)) if self._replace_active else 0
+
+    def _can_replace(self) -> bool:
+        return (self._replace_active and self._replacer is not None and not self._error
+                and self._query.text != "" and self._replace_count() > 0)
 
     def _can_bulk_status(self) -> bool:
         q = self._query
@@ -119,6 +145,63 @@ class Finder(QObject):
         self._current_row = self._find_row(rows, keep)
         self.changed.emit()
         self._load_preview()
+
+    @Slot(bool, str)
+    def setReplace(self, active: bool, text: str) -> None:
+        """Show replace (``active``) with replacement ``text``; results then carry
+        what each match would become, and a checkbox."""
+        if (active, text) == (self._replace_active, self._replace_text):
+            return
+        self._replace_active = active
+        self._replace_text = text
+        self.rerun()
+
+    @Slot(int, bool)
+    def setChecked(self, row: int, checked: bool) -> None:
+        """Include (or leave out) one match when replacing."""
+        r = self._results.row(row)
+        if r is None or r.message_index < 0 or r.checked == checked:
+            return
+        if checked:
+            self._unchecked.discard(r.key)
+        else:
+            self._unchecked.add(r.key)
+        self._results.set_row(row, dataclasses.replace(r, checked=checked))
+        self.changed.emit()
+        if row == self._current_row:
+            self._load_preview()
+
+    @Slot(bool)
+    def setAllChecked(self, checked: bool) -> None:
+        """Check or uncheck every shown match."""
+        rows = self._results.rows()
+        self._unchecked = set() if checked else {r.key for r in rows if r.message_index >= 0}
+        for i, r in enumerate(rows):
+            self._results.set_row(i, dataclasses.replace(r, checked=checked))
+        self.changed.emit()
+        self._load_preview()
+
+    @Slot()
+    def applyReplace(self) -> None:
+        """Replace every checked match in the set: one Finder undo step. Matches
+        past the shown limit are replaced too (they can't be unchecked)."""
+        project = self._backend.project
+        if project is None or not self._can_replace():
+            return
+        try:
+            changed, count = project.replace(
+                self._pattern, self._replacer, self._query.roles, self._set, self._unchecked
+            )
+        except SearchError as e:
+            self._error = str(e)
+            self.changed.emit()
+            return
+        self._unchecked = set()
+        self._backend.refreshIds(changed)
+        if count:
+            self.notice.emit(f"Replaced {_matches(count)} in {_conversations(len(changed))}")
+        else:
+            self.notice.emit("Nothing changed")
 
     @Slot(int)
     def select(self, row: int) -> None:
@@ -187,6 +270,7 @@ class Finder(QObject):
         project = self._backend.project
         q = self._query
         self._pattern = None
+        self._replacer = None
         self._set = []
         self._match_count = 0
         self._truncated = False
@@ -229,10 +313,40 @@ class Finder(QObject):
             ResultRow(
                 m.conversation_id, m.message_index, m.role, *snip,
                 statuses.get(m.conversation_id, ""), tuple(sorted(tags.get(m.conversation_id, ()), key=str.casefold)),
+                m.start, m.end,
             )
             for m, snip in zip(result.matches, result.snippets)
         ]
+        if not self._replace_active:
+            return rows, ""
+        # Only shown matches can be unchecked; forget keys that are gone.
+        self._unchecked &= {r.key for r in rows}
+        try:
+            replacer = compile_replacement(
+                SearchOptions(q.text, q.case_sensitive, q.whole_word, q.regex, q.roles), self._replace_text
+            )
+            rows = self._with_replacements(project, rows, replacer)
+        except SearchError as e:
+            return rows, str(e)
+        self._replacer = replacer
         return rows, ""
+
+    def _with_replacements(self, project, rows: list[ResultRow], replacer: Replacer) -> list[ResultRow]:
+        """``rows`` with what each match becomes, and whether it is checked."""
+        conversations = {}
+        found: dict[tuple[int, int], dict[tuple[int, int], re.Match[str]]] = {}
+        out = []
+        for r in rows:
+            where = (r.conversation_id, r.message_index)
+            if where not in found:
+                if r.conversation_id not in conversations:
+                    conversations[r.conversation_id] = project.get(r.conversation_id)
+                content = conversations[r.conversation_id].messages[r.message_index].content
+                found[where] = {(m.start(), m.end()): m for m in self._pattern.finditer(content)}
+            match = found[where].get((r.start, r.end))
+            replacement = replacer(match) if match is not None else ""
+            out.append(dataclasses.replace(r, replacement=replacement, checked=r.key not in self._unchecked))
+        return out
 
     @staticmethod
     def _find_row(rows: list[ResultRow], old: ResultRow | None) -> int:
@@ -262,10 +376,10 @@ class Finder(QObject):
             self.previewChanged.emit()
             return
         rows = []
-        for msg in conv.messages:
+        for index, msg in enumerate(conv.messages):
             if isinstance(msg.content, str):
                 searched = self._pattern is not None and msg.role in self._query.roles
-                spans = find_all(self._pattern, msg.content) if searched else []
+                spans = self._spans(conv.id, index, msg.content) if searched else []
                 rows.append(PreviewRow(str(msg.role), self._mark(msg.content, spans), bool(spans)))
             else:
                 text = json.dumps(msg.content, ensure_ascii=False, indent=2)
@@ -275,12 +389,33 @@ class Finder(QObject):
         self._preview_focus = max(row.message_index, 0)
         self.previewChanged.emit()
 
-    def _mark(self, text: str, spans: list[tuple[int, int]]) -> str:
+    def _spans(self, cid: int, index: int, text: str) -> list[tuple[int, int, str | None]]:
+        """Match spans in one message, each with its replacement (None when not
+        replacing or the match is unchecked)."""
+        if self._replacer is None:
+            return [(s, e, None) for s, e in find_all(self._pattern, text)]
+        spans = []
+        for m in self._pattern.finditer(text):
+            if m.end() == m.start():
+                continue
+            replacing = (cid, index, m.start(), m.end()) not in self._unchecked
+            try:
+                spans.append((m.start(), m.end(), self._replacer(m) if replacing else None))
+            except SearchError:
+                spans.append((m.start(), m.end(), None))
+        return spans
+
+    def _mark(self, text: str, spans: list[tuple[int, int, str | None]]) -> str:
         bg, fg = self._colors
         out, pos = [], 0
-        for start, end in spans:
+        for start, end, replacement in spans:
             out.append(_escape(text[pos:start]))
-            out.append(f'<span style="background-color:{bg}; color:{fg}">{_escape(text[start:end])}</span>')
+            old = _escape(text[start:end])
+            if replacement is None:
+                out.append(f'<span style="background-color:{bg}; color:{fg}">{old}</span>')
+            else:  # old struck through, then the new text
+                out.append(f'<span style="background-color:{bg}; color:{fg}"><s>{old}</s></span>'
+                           f'<span style="color:{bg}"><b>{_escape(replacement)}</b></span>')
             pos = end
         out.append(_escape(text[pos:]))
         return "".join(out)
@@ -299,6 +434,10 @@ class Finder(QObject):
 
 def _conversations(n: int) -> str:
     return f"{n} conversation{'s' if n != 1 else ''}"
+
+
+def _matches(n: int) -> str:
+    return f"{n} match{'es' if n != 1 else ''}"
 
 
 def _escape(text: str) -> str:

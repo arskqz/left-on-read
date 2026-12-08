@@ -4,8 +4,8 @@ Left on Read is a keyboard-first tool. Nearly everything has a key, and once you
 know a dozen of them a review pass goes quickly. This guide follows the same
 order as a real session: import, review, edit, export.
 
-> Tags and search work now. Replace in Finder arrives in the next update, and word
-> statistics after that.
+> Tags, search and replace, the project system prompt and filtered export work now.
+> Word statistics arrive in a later update.
 
 ## 1. Concepts
 
@@ -14,9 +14,10 @@ order as a real session: import, review, edit, export.
 | **Source dataset** | Your `.json` / `.jsonl` file. It is **never modified**. Left on Read only reads it. |
 | **Project** (`.dsproj`) | A single file that holds a copy of the conversations plus your work: edits, keep/archive decisions, archive reasons and undo history. |
 | **Autosave** | Every decision and edit is written to the project immediately. There is no Save command. Close the app whenever you like, and it reopens at the same conversation. |
-| **Undo** | `Ctrl+Z` steps back through your changes, even after a restart. There is one history, but each place only undoes its own kind of change, so a stray press never reverts work you didn't mean to touch. **Review** undoes review actions (keep, archive, archive reason, tags, New). **Edit mode** undoes only the open conversation's edits. **Finder** undoes bulk changes (tag rename, merge or delete, and later replace). When the next step belongs elsewhere, `Ctrl+Z` stops and a note says where to go, e.g. *"Next undo is an edit in #12: open it and press E, then Ctrl+Z"*. A note also appears when an undo restores a deleted turn, removes an added turn or a new conversation, or reverts a bulk change. |
+| **Undo** | `Ctrl+Z` steps back through your changes, even after a restart. There is one history, but each place only undoes its own kind of change, so a stray press never reverts work you didn't mean to touch. **Review** undoes review actions (keep, archive, archive reason, tags, New). **Edit mode** undoes only the open conversation's edits. **Finder** (and **Settings**) undo bulk changes (tag all, tag rename, merge or delete, keep / archive all, replace, system prompt *Apply to all*). When the next step belongs elsewhere, `Ctrl+Z` stops and a note says where to go, e.g. *"Next undo is an edit in #12: open it and press E, then Ctrl+Z"*. A note also appears when an undo restores a deleted turn, removes an added turn or a new conversation, or reverts a bulk change. |
 | **Tags** | Free-text labels on conversations (`night`, `fix-later`, …) for your own workflow. Case doesn't matter: `Night` and `night` are the same tag. They are never exported. |
 | **Export** | Writes a new dataset from the project, in **the same schema and formatting as the source**. Exports are always clean: no status, tags or reasons. |
+| **Project system prompt** | An optional prompt that every conversation should start with. Set it in *Settings → Project*. |
 
 Supported schemas: Unsloth role/content, OpenAI `messages`, and ShareGPT
 `from`/`value` (JSON array or JSONL). See the README for details.
@@ -54,7 +55,7 @@ itself is not touched.
   characters, words per role) and validation **warnings**. Warnings never block
   you, because some datasets break the rules on purpose.
 - **Controls** in the action bar shows the shortcut list inside the app.
-- `Ctrl+B` hides or shows the sidebar. `Ctrl+1` / `Ctrl+2` switch between Review and Finder.
+- `Ctrl+B` hides or shows the sidebar. `Ctrl+1` / `Ctrl+2` / `Ctrl+3` switch between Review, Finder and Settings.
 
 ### Queues
 
@@ -125,16 +126,20 @@ While you are editing, the review keys (K, A, S, N, arrows) are off, so you can 
 
 Roles are fixed labels. To change a turn's role, add a new turn with the right
 role, then delete the old one. To add a system turn, use *+ system* at the bottom
-of the conversation while editing. Turns that are not plain text (for example,
-structured content) are shown read-only.
+of the conversation while editing: it always goes **at the top**, is shown expanded,
+and is filled with the project system prompt (or, if none is set, the most common
+system prompt in your data). *+ system* is only offered while the conversation has
+no leading system turn. Turns that are not plain text (for example, structured
+content) are shown read-only.
 
 **New conversation:** `N` (or **New**) adds a blank conversation with one empty
-user turn at the end of the list and opens it for editing. `Ctrl+Z` removes it again.
+user turn at the end of the list and opens it for editing. While the project
+system prompt is on, it starts with that prompt. `Ctrl+Z` removes it again.
 
 ## 5. Finder
 
-Finder (`Ctrl+2`, or `Ctrl+F` to jump straight into search) is for working on
-**sets** of conversations:
+Finder (`Ctrl+2`, `Ctrl+F` to jump straight into search, `Ctrl+H` for replace)
+is for working on **sets** of conversations:
 
 - **Left:** the same conversation list as in Review.
 - **Centre:** the tools. You build a set there and act on it.
@@ -191,6 +196,30 @@ All of these are one step that `Ctrl+Z` **in Finder** undoes.
 name of another tag **merges** them, and the dialog warns you first. `Ctrl+Z` in
 Finder undoes these too.
 
+### Replace
+
+`Ctrl+H` (*Edit → Replace…*, or the `⇄` button next to the search options) adds a
+**Replace** row under the search field. If the search is still empty, the cursor
+goes to the search field first; press `Ctrl+H` again to jump to the replacement.
+
+- Every match row gets a **checkbox** and shows ~~old~~ → new. The preview marks
+  each match the same way.
+- Uncheck the matches to leave alone: click the box, or press `Space` on the
+  selected row. **All** / **None** check or uncheck every shown match.
+- **Replace N…** asks once, then replaces every checked match in the set. It is
+  one step that `Ctrl+Z` in Finder undoes.
+- Plain search inserts the replacement as typed. With `.*` (regex) on, `\1` and
+  `\g<name>` insert groups, as in Python's `re.sub`. A bad group reference shows a
+  warning instead of a preview. An empty replacement deletes the match.
+- Replace follows the same scope as search: **In** roles, status and tag filter.
+  System turns are off by default, so renaming a character doesn't touch the system
+  prompt unless you tick *system*.
+- Only the first 1000 matches are listed, but **Replace N…** covers every match;
+  matches past the list can't be unchecked. Narrow the set first if that matters.
+
+Replace is the one bulk action that works directly on search results (it has its
+own per-match preview), so you don't need to tag first.
+
 ### Ways to use tags
 
 1. **Review a subset.** Say a fine-tuned character always thinks it's night.
@@ -202,28 +231,55 @@ Finder undoes these too.
 3. **Notes while reviewing.** Press `T` and add your own tags (`fix-later`,
    `calendar-gag`, …).
 
-Replace (`Ctrl+H`) comes in the next update.
-
 ## 6. Export
 
-*File → Export all… / Export kept… / Export archived…* writes a new file:
+*File → Export…* opens a small dialog:
+
+- **Status:** *Kept* (the default), *Archived* or *All*.
+- **Tags:** an optional tag filter, written like Finder's (`night AND NOT fix-later`).
+  Leave it empty to export every conversation with that status.
+- The dialog shows how many conversations will be written. **Choose file…** then asks
+  where to save.
+
+The file is written:
 
 - in the same schema and formatting as the source (byte-identical if you changed nothing);
 - without any project-only data (status, reasons, tags);
 - never over the source file. Pick a new name.
 
 A common workflow: review everything, then export **kept** as your training set
-and **archived** as a record of what was removed.
+and **archived** as a record of what was removed. The tag filter exports a subset,
+for example only the kept conversations tagged `eval` as a test set.
 
-## 7. Appearance
+## 7. Settings
 
-*View → Appearance*:
+*File → Settings…* (`Ctrl+,`), `Ctrl+3`, or **Settings** in the mode switch. Pick a
+section on the left. Settings also opens without a project (App only); **Back**
+returns to the start screen.
 
-- **Background colour…**: a solid colour. Picking one turns off the backdrop.
+### Project: system prompt
+
+Most datasets use the same system prompt in every conversation, and it must come
+**first**. Here you set it once for the project:
+
+- The editor is **pre-filled** with the most common system prompt in your data
+  (marked with a note) until you save one. Nothing is applied until you confirm.
+- **Use a project system prompt** (on / off). While on, **New** (`N`) conversations
+  start with it. Turning it off changes nothing in your conversations.
+- **Save** stores the text in the project without touching any conversation.
+  **Revert** drops unsaved changes.
+- **Apply to all…** (only while on) shows how many conversations get a new system
+  turn and how many have their leading one replaced, then makes the prompt the
+  first turn of **every** conversation. It is one undo step: `Ctrl+Z` here or in Finder.
+  Other system turns later in a conversation are left alone (validation warns about them).
+
+### App: appearance
+
+- **Background colour**: a solid colour. Picking one turns off the backdrop.
+- **Highlight colour**: the accent used for selections, buttons and the assistant label.
 - **Backdrop**: an image behind the panels, darkened slightly so text stays
-  readable. *Open backdrops folder*, drop `.png` / `.jpg` / `.webp` files in it,
-  then *Reload backdrops*. While a backdrop is active, the background colour isn't used.
-- **Highlight colour…**: the accent used for selections, buttons and the assistant label.
+  readable. *Open folder*, drop `.png` / `.jpg` / `.webp` files in it, then
+  *Reload*. While a backdrop is active, the background colour isn't used.
 - **Reset to defaults**.
 
 The background is either a colour or a backdrop, never both.
@@ -252,8 +308,10 @@ byte for byte. Exit codes: 0 = identical, 2 = it differs, 1 = it couldn't be rea
 | Where | Key | Action |
 |---|---|---|
 | Anywhere | `Ctrl+N` / `Ctrl+O` | New project / open project |
-| | `Ctrl+Z` | Undo: review actions in Review, this conversation's edits in edit mode, bulk changes in Finder |
-| | `Ctrl+1` / `Ctrl+2` | Review / Finder |
+| | `Ctrl+Z` | Undo: review actions in Review, this conversation's edits in edit mode, bulk changes in Finder and Settings |
+| | `Ctrl+1` / `Ctrl+2` / `Ctrl+3` | Review / Finder / Settings |
+| | `Ctrl+,` | Settings |
+| | `Ctrl+F` / `Ctrl+H` | Search / replace in Finder |
 | | `Ctrl+B` | Toggle sidebar |
 | | `Ctrl+Q` (Linux) | Quit; on Windows use *File → Quit* or close the window |
 | Reviewing | `→` `K` / `←` `A` / `S` | Keep / Archive / Skip |
@@ -266,6 +324,8 @@ byte for byte. Exit codes: 0 = identical, 2 = it differs, 1 = it couldn't be rea
 | | `Ctrl+F` | Search in Finder |
 | Finder | `Enter` / `↓` in a field | Move into the results |
 | | `↑` / `↓`, `Enter`, `Esc` | Pick a result (preview), open it in Review, back to the search field |
+| | `Space` (replace open) | Check / uncheck the selected match |
+| | `Esc` in the replacement field | Close replace |
 | After archiving | `1`–`4`, `Esc` | Archive reason, or none |
 | Editing | `Tab` / `Shift+Tab`, `↑` `↓` at the edges | Move between turns |
 | | `Shift+Enter` (or `Ctrl+Enter`) | Add the next turn below |

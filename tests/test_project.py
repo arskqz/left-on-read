@@ -333,3 +333,95 @@ def test_rename_tag_can_respell(project):
     assert project.tag_counts() == [("Night", 2)]
     assert project.rename_tag("Night", "night ") == [1, 2]
     assert project.rename_tag("night", "night") == []
+
+
+def _replace(project, text, template, roles=("user", "assistant"), exclude=(), **kw):
+    from leftonread.core.search import SearchOptions, compile_replacement, compile_search
+
+    options = SearchOptions(text, **kw)
+    return project.replace(
+        compile_search(options), compile_replacement(options, template), roles, project.ids(), exclude
+    )
+
+
+def test_replace_is_one_bulk_undo_step(project, unsloth_sample, tmp_path):
+    before = {c.id: c for c in project.conversations()}
+    changed, count = _replace(project, "pip", "Bo")
+    assert (changed, count) == ([1, 3], 2)
+    assert project.get(1).messages[1].content == "Good morning, Bo!"
+    assert "Pip" in project.get(1).messages[0].content  # system role not searched
+    assert {a for _, a in project.last_change()} == {"bulk.replace"}
+
+    # The search index follows, and the messages keep their round-trip hints.
+    from leftonread.core.search import SearchOptions, compile_search
+
+    found = project.search(compile_search(SearchOptions("bo", whole_word=True)), ["user", "assistant"], project.ids())
+    assert found.conversation_ids == [1, 3]
+    assert project.get(1).messages[1].key_order == before[1].messages[1].key_order
+
+    assert project.undo() == [1, 3]
+    assert {c.id: c for c in project.conversations()} == before
+    out = tmp_path / "out.json"
+    project.export(out)
+    assert out.read_bytes() == unsloth_sample.read_bytes()
+
+
+def test_replace_excludes_and_roles(project):
+    # "light" in #3 assistant (message 4): "Keeping the light on" — exclude it.
+    text = project.get(3).messages[4].content
+    start = text.index("light")
+    changed, count = _replace(
+        project, "light", "lamp", roles=("system", "user", "assistant"), exclude=[(3, 4, start, start + 5)]
+    )
+    assert count == 5  # 6 matches, minus the excluded one
+    assert "light on" in project.get(3).messages[4].content
+    assert project.get(1).messages[0].content.startswith("You are Pip, a cheerful lamphouse")
+    assert changed == [1, 2, 3, 4]
+    assert _replace(project, "nothing-here", "x") == ([], 0)
+
+
+def test_system_prompt_config_and_apply(project):
+    assert project.system_prompt() is None and not project.system_prompt_enabled()
+    common = project.get(1).messages[0].content
+    assert project.common_system_prompt() == common
+
+    project.set_system_prompt("You are Bo.", True)
+    assert project.system_prompt() == "You are Bo." and project.system_prompt_enabled()
+    assert not project.can_undo  # configuration is not history
+
+    conv = project.get(2)
+    del conv.messages[0]
+    project.update_conversation(conv)
+    assert project.system_prompt_plan("You are Bo.") == (1, 3)
+    assert project.system_prompt_plan(common) == (1, 0)
+
+    before = {c.id: c for c in project.conversations()}
+    assert project.apply_system_prompt("You are Bo.") == [1, 2, 3, 4]
+    for c in project.conversations():
+        assert c.messages[0].role == "system" and c.messages[0].content == "You are Bo."
+        assert sum(m.role == "system" for m in c.messages) == 1
+    assert project.get(1).messages[0].key_order == before[1].messages[0].key_order
+    assert {a for _, a in project.last_change()} == {"bulk.system_prompt"}
+    assert project.apply_system_prompt("You are Bo.") == []
+
+    project.undo()
+    assert {c.id: c for c in project.conversations()} == before
+
+    project.close()
+    with Project.open(project.path) as p:
+        assert p.system_prompt() == "You are Bo." and p.system_prompt_enabled()
+
+
+def test_export_with_tag_filter(project, tmp_path):
+    from leftonread.core.tags import parse_tag_filter
+
+    project.tag_many([1, 3], "night")
+    project.add_tag(3, "fix-later")
+    project.set_status(1, "keep")
+    out = tmp_path / "out.json"
+    assert project.export(out, tag_filter=parse_tag_filter("night AND NOT fix-later")) == 1
+    assert project.export(out, "keep", parse_tag_filter("night")) == 1
+    assert project.export(out, "archive", parse_tag_filter("night")) == 0
+    assert project.export(out, None, parse_tag_filter("night")) == 2
+    data = json.loads(out.read_text(encoding="utf-8"))
+    assert len(data) == 2 and "fix-later" not in out.read_text(encoding="utf-8")

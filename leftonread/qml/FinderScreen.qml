@@ -16,6 +16,9 @@ RowLayout {
     function focusSearch() {
         panel.focusSearch()
     }
+    function focusReplace() {
+        panel.focusReplace()
+    }
 
     objectName: "finderScreen"
     spacing: Theme.gap

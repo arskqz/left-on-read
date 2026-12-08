@@ -94,7 +94,9 @@ RowLayout {
                         ["Ctrl+D", qsTr("Delete turn (editing)")],
                         ["Ctrl+Z", qsTr("Undo: review actions here, edits while editing, bulk changes in Finder")],
                         ["Ctrl+F", qsTr("Search in Finder")],
-                        ["Ctrl+1 / Ctrl+2", qsTr("Review / Finder")]
+                        ["Ctrl+H", qsTr("Replace in Finder")],
+                        ["Ctrl+1 / 2 / 3", qsTr("Review / Finder / Settings")],
+                        ["Ctrl+,", qsTr("Settings")]
                     ]
                     delegate: RowLayout {
                         required property var modelData

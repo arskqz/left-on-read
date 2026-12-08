@@ -7,17 +7,39 @@ import ".."
 // filter (with no search text: every conversation with that status and tags).
 // Results list one row per match (or per conversation), the preview below shows
 // the selected conversation with the matches marked, and the tag column on the
-// right feeds the tag filter. Actions act on the whole set.
+// right feeds the tag filter. Actions act on the whole set. Replace (Ctrl+H)
+// adds a replacement row: each match gets a checkbox and shows what it becomes.
 Rectangle {
     id: root
 
     signal reviewRequested()  // a queue was made or a conversation opened: switch to Review
 
     readonly property var finder: backend.finder
+    property bool replaceOpen: false
 
     function focusSearch() {
         searchField.forceActiveFocus()
         searchField.selectAll()
+    }
+
+    // Ctrl+H: show replace; the cursor goes to the search field until it has text.
+    function focusReplace() {
+        setReplaceOpen(true)
+        const field = searchField.text === "" ? searchField : replaceField
+        field.forceActiveFocus()
+        field.selectAll()
+    }
+
+    function setReplaceOpen(open) {
+        replaceOpen = open
+        replaceDebounce.stop()
+        finder.setReplace(open, replaceField.text)
+    }
+
+    function toggleCurrentChecked() {
+        const item = results.currentItem
+        if (finder.replaceActive && item && item.messageIndex >= 0)
+            finder.setChecked(finder.currentRow, !item.included)
     }
 
     function runSearch() {
@@ -60,6 +82,11 @@ Rectangle {
         id: debounce
         interval: 250
         onTriggered: root.runSearch()
+    }
+    Timer {
+        id: replaceDebounce
+        interval: 250
+        onTriggered: root.finder.setReplace(root.replaceOpen, replaceField.text)
     }
 
     function syncColors() {
@@ -119,6 +146,62 @@ Rectangle {
                 surface: Theme.panel
                 tip: qsTr("Regular expression")
                 onToggled: debounce.restart()
+            }
+            ThemedButton {
+                objectName: "replaceToggle"
+                text: "⇄"
+                checkable: true
+                checked: root.replaceOpen
+                surface: Theme.panel
+                tip: qsTr("Replace (Ctrl+H)")
+                onClicked: root.setReplaceOpen(!root.replaceOpen)
+            }
+        }
+
+        RowLayout {
+            visible: root.replaceOpen
+            spacing: 6
+            Layout.fillWidth: true
+
+            Label { text: qsTr("Replace"); color: Theme.textDim; Layout.preferredWidth: 52 }
+            TextField {
+                id: replaceField
+                objectName: "replaceField"
+                placeholderText: regexButton.checked ? qsTr("Replacement (\\1, \\g<name> for groups)")
+                                                     : qsTr("Replacement (empty deletes the match)")
+                Layout.fillWidth: true
+                Layout.minimumWidth: 80
+                onTextChanged: replaceDebounce.restart()
+                onAccepted: root.focusResults()
+                Keys.onDownPressed: root.focusResults()
+                Keys.onEscapePressed: {
+                    root.setReplaceOpen(false)
+                    searchField.forceActiveFocus()
+                }
+            }
+            ThemedButton {
+                objectName: "checkAllButton"
+                text: qsTr("All")
+                surface: Theme.panel
+                enabled: root.finder.replaceActive && root.finder.matchCount > 0
+                tip: qsTr("Check every match")
+                onClicked: root.finder.setAllChecked(true)
+            }
+            ThemedButton {
+                objectName: "checkNoneButton"
+                text: qsTr("None")
+                surface: Theme.panel
+                enabled: root.finder.replaceActive && root.finder.matchCount > 0
+                tip: qsTr("Uncheck every shown match")
+                onClicked: root.finder.setAllChecked(false)
+            }
+            ThemedButton {
+                objectName: "replaceButton"
+                text: qsTr("Replace %n…", "", root.finder.replaceCount)
+                surface: Theme.panel
+                enabled: root.finder.canReplace
+                tip: qsTr("Replace every checked match (one Finder undo step)")
+                onClicked: replaceDialog.open()
             }
         }
 
@@ -273,7 +356,10 @@ Rectangle {
                         required property string after
                         required property string status
                         required property var tags
+                        required property string replacement
+                        required property bool included
                         readonly property bool current: ListView.isCurrentItem
+                        readonly property bool replacing: root.finder.replaceActive && messageIndex >= 0
 
                         width: ListView.view.width - 10
                         padding: 6
@@ -284,6 +370,9 @@ Rectangle {
                             results.forceActiveFocus()
                         }
                         onDoubleClicked: root.openInReview(conversationId)
+                        // The current row holds the list's focus; as a button it would
+                        // take Space as a click, so Space toggles the checkbox here.
+                        Keys.onSpacePressed: root.toggleCurrentChecked()
 
                         background: Rectangle {
                             radius: Theme.smallRadius
@@ -294,6 +383,17 @@ Rectangle {
                         }
                         contentItem: RowLayout {
                             spacing: 8
+                            CheckBox {
+                                objectName: "replaceCheck"
+                                visible: resultRow.replacing
+                                checked: resultRow.included
+                                focusPolicy: Qt.NoFocus
+                                padding: 0
+                                onToggled: root.finder.setChecked(resultRow.index, checked)
+                                ToolTip.visible: hovered
+                                ToolTip.delay: 500
+                                ToolTip.text: qsTr("Replace this match (Space)")
+                            }
                             Rectangle {
                                 implicitWidth: 8
                                 implicitHeight: 8
@@ -352,7 +452,11 @@ Rectangle {
                                     ? root.escapeHtml(resultRow.before || qsTr("(no user message)"))
                                     : root.escapeHtml(resultRow.before)
                                       + "<b><font color=\"" + settings.highlightColor + "\">"
-                                      + root.escapeHtml(resultRow.hit) + "</font></b>"
+                                      + (resultRow.replacing && resultRow.included
+                                         ? "<s>" + root.escapeHtml(resultRow.hit) + "</s> → "
+                                           + root.escapeHtml(resultRow.replacement)
+                                         : root.escapeHtml(resultRow.hit))
+                                      + "</font></b>"
                                       + root.escapeHtml(resultRow.after)
                                 color: resultRow.status === "archive" ? Theme.textDim : Theme.text
                                 elide: Text.ElideRight
@@ -527,6 +631,35 @@ Rectangle {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    Dialog {
+        id: replaceDialog
+        objectName: "replaceDialog"
+        parent: Overlay.overlay
+        anchors.centerIn: parent
+        modal: true
+        title: qsTr("Replace")
+        standardButtons: Dialog.Ok | Dialog.Cancel
+        onAccepted: {
+            root.finder.applyReplace()
+            // Leave the replacement field, so Ctrl+Z undoes the replace instead of
+            // the field's own text undo.
+            results.forceActiveFocus()
+        }
+
+        // A layout, not a bare fixed-width Label: the Dialog would resize the
+        // Label and loop on implicitWidth.
+        ColumnLayout {
+            Label {
+                text: qsTr("Replace %n match(es)", "", root.finder.replaceCount)
+                      + " " + qsTr("in up to %n conversation(s)?", "", root.finder.conversationCount)
+                      + (root.finder.truncated ? " " + qsTr("Matches past the first %1 are replaced too.").arg(root.finder.limit) : "")
+                      + " " + qsTr("Undo in Finder with Ctrl+Z.")
+                wrapMode: Text.Wrap
+                Layout.preferredWidth: 320
             }
         }
     }
