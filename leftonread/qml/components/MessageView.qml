@@ -47,7 +47,8 @@ ListView {
     boundsBehavior: Flickable.StopAtBounds
     ScrollBar.vertical: ScrollBar {}
 
-    // Edit mode: add a turn at the end, choosing its role.
+    // Edit mode: add a turn at the end, choosing its role. "+ system" adds the
+    // system turn at the top instead, so it is offered only while there is none.
     footer: RowLayout {
         visible: view.editing
         height: visible ? implicitHeight + 18 : 0
@@ -62,7 +63,8 @@ ListView {
             Layout.alignment: Qt.AlignBottom
         }
         Repeater {
-            model: ["user", "assistant", "system"]
+            model: backend.messages.firstRole === "system"
+                   ? ["user", "assistant"] : ["user", "assistant", "system"]
 
             Label {
                 id: addLabel

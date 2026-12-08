@@ -1,6 +1,14 @@
 import pytest
 
-from leftonread.core.search import SearchError, SearchOptions, compile_search, find_all, snippet
+from leftonread.core.search import (
+    SearchError,
+    SearchOptions,
+    compile_replacement,
+    compile_search,
+    find_all,
+    replace_spans,
+    snippet,
+)
 
 
 def spans(text, haystack, **kw):
@@ -40,3 +48,28 @@ def test_snippet():
     assert before.startswith("…") and len(before) <= 11 and before.endswith(" ")
     assert hit == "HIT" and after.endswith("…") and after.startswith(" ")
     assert snippet("one\n\ntwo  three", 5, 8) == ("one ", "two", " three")
+
+
+def test_plain_replacement_is_literal():
+    options = SearchOptions("tea")
+    repl = compile_replacement(options, r"co\1ffee")
+    assert replace_spans("tea, Tea", compile_search(options), repl) == (r"co\1ffee, co\1ffee", 2)
+
+
+def test_regex_replacement_expands_groups():
+    options = SearchOptions(r"(\w+)@(?P<host>\w+)", regex=True)
+    repl = compile_replacement(options, r"\g<host>:\1")
+    assert replace_spans("a@b and c@d", compile_search(options), repl) == ("b:a and d:c", 2)
+
+    bad = compile_replacement(options, r"\3")
+    with pytest.raises(SearchError, match="Invalid replacement"):
+        replace_spans("a@b", compile_search(options), bad)
+
+
+def test_replace_spans_skips_and_ignores_empty_matches():
+    options = SearchOptions("x*", regex=True)
+    pattern = compile_search(options)
+    repl = compile_replacement(options, "-")
+    assert replace_spans("axxbx", pattern, repl) == ("a-b-", 2)
+    assert replace_spans("axxbx", pattern, repl, skip=[(1, 3)]) == ("axxb-", 1)
+    assert replace_spans("abc", pattern, repl) == ("abc", 0)

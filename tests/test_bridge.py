@@ -1,3 +1,4 @@
+import json
 import os
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -231,7 +232,7 @@ def test_backend_edit_message(backend, project_file, tmp_path, unsloth_sample):
 
     backend.undo()
     out = tmp_path / "out.json"
-    backend.exportTo(url(out), "all")
+    backend.exportTo(url(out), "all", "")
     assert out.read_bytes() == unsloth_sample.read_bytes()
 
 
@@ -271,7 +272,7 @@ def test_export_from_backend(backend, project_file, tmp_path):
     backend.openProject(url(project_file))
     out = tmp_path / "out.json"
 
-    backend.exportTo(url(out), "all")
+    backend.exportTo(url(out), "all", "")
 
     assert messages == ["Exported 4 conversations to out.json."]
 
@@ -298,7 +299,18 @@ def test_main_qml_loads_without_warnings(app, settings, project_file, tmp_path):
     app.processEvents()
     window.setProperty("mode", "finder")
     app.processEvents()
+    window.findChild(QObject, "finderScreen").focusReplace()
+    backend.finder.search("pip", False, False, False, ["user", "assistant"], "all", "")
+    app.processEvents()
     window.setProperty("sidebarOpen", False)
+    app.processEvents()
+    window.setProperty("mode", "settings")
+    app.processEvents()
+    window.findChild(QObject, "settingsScreen").setProperty("section", "app")
+    app.processEvents()
+    window.findChild(QObject, "exportOptions").ask()
+    app.processEvents()
+    window.findChild(QObject, "exportTags").setProperty("text", "night AND")
     app.processEvents()
 
     folder = tmp_path / "backdrops"
@@ -308,6 +320,8 @@ def test_main_qml_loads_without_warnings(app, settings, project_file, tmp_path):
     app.processEvents()
 
     backend.close()
+    app.processEvents()
+    window.setProperty("mode", "settings")  # Settings without a project: App only
     app.processEvents()
 
     assert warnings == []
@@ -328,7 +342,7 @@ def test_backend_delete_message(backend, project_file, tmp_path, unsloth_sample)
     backend.undo()
     assert backend.messages.rowCount() == 5
     out = tmp_path / "out.json"
-    backend.exportTo(url(out), "all")
+    backend.exportTo(url(out), "all", "")
     assert out.read_bytes() == unsloth_sample.read_bytes()
 
 
@@ -350,7 +364,7 @@ def test_backend_insert_message(backend, project_file, tmp_path, unsloth_sample)
     assert backend.messages.rowCount() == 7
 
     out = tmp_path / "edited.json"
-    backend.exportTo(url(out), "all")
+    backend.exportTo(url(out), "all", "")
     text = out.read_text(encoding="utf-8")
     assert '"One more thing"' in text and '"Sure."' in text
 
@@ -358,7 +372,7 @@ def test_backend_insert_message(backend, project_file, tmp_path, unsloth_sample)
         backend.undo()
     assert backend.messages.rowCount() == 5
     out = tmp_path / "out.json"
-    backend.exportTo(url(out), "all")
+    backend.exportTo(url(out), "all", "")
     assert out.read_bytes() == unsloth_sample.read_bytes()
 
 
@@ -377,7 +391,7 @@ def test_backend_move_message(backend, project_file, tmp_path, unsloth_sample):
     assert backend.canUndo
     backend.undo()
     assert texts() == before
-    backend.exportTo(url(tmp_path / "out.json"), "all")
+    backend.exportTo(url(tmp_path / "out.json"), "all", "")
     assert (tmp_path / "out.json").read_bytes() == unsloth_sample.read_bytes()
 
 
@@ -401,7 +415,7 @@ def test_backend_new_conversation(backend, project_file, tmp_path, unsloth_sampl
     backend.undo()
     assert backend.conversations.rowCount() == 4 and backend.totalCount == 4
     assert backend.currentRow == 3
-    backend.exportTo(url(tmp_path / "out.json"), "all")
+    backend.exportTo(url(tmp_path / "out.json"), "all", "")
     assert (tmp_path / "out.json").read_bytes() == unsloth_sample.read_bytes()
 
 
@@ -933,4 +947,224 @@ def test_tag_popup_and_finder_keyboard(app, settings, project_file):
     assert {"name": "sea", "count": 1} in backend.allTags
     assert warnings == []
     backend.close()
+    del engine
+
+
+# -- Phase 3c-3e: replace, system prompt, export with tag filter ------------------
+
+
+def test_finder_replace(backend, project_file):
+    notes, notices = [], []
+    backend.undoNote.connect(notes.append)
+    backend.openProject(url(project_file))
+    f = finder_search(backend, "pip")
+    f.active = True  # on screen: re-runs after data changes
+    f.notice.connect(notices.append)
+    assert not f.replaceActive and not f.canReplace and f.results.row(0).replacement == ""
+
+    f.setReplace(True, "Bo")
+    assert f.replaceActive and f.canReplace and f.replaceCount == 2
+    assert [(r.hit, r.replacement, r.checked) for r in f.results.rows()] == [("Pip", "Bo", True), ("Pip", "Bo", True)]
+    f.setColors("#ff0000", "#000000")
+    f.select(0)
+    assert '<s>Pip</s></span><span style="color:#ff0000"><b>Bo</b></span>' in f.preview.row(1).html
+
+    f.setChecked(1, False)  # leave #3's "Pip" alone
+    assert f.replaceCount == 1 and not f.results.row(1).checked
+    f.rerun()
+    assert not f.results.row(1).checked  # unchecked survives a re-run
+    backend.openConversation(1)
+    f.applyReplace()
+    assert notices[-1] == "Replaced 1 match in 1 conversation"
+    assert backend.messages.data(backend.messages.index(1)) == "Good morning, Bo!"  # open conversation refreshed
+    assert f.matchCount == 1 and f.results.row(0).conversation_id == 3  # search re-ran
+
+    backend.undoReview()  # Review stops at the bulk step
+    assert notes[-1].startswith("Next undo is a replace in 1 conversation")
+    backend.undoFinder()
+    assert notes[-1] == "Undone: replace in 1 conversation"
+    assert backend.messages.data(backend.messages.index(1)) == "Good morning, Pip!"
+
+    f.setAllChecked(False)
+    assert f.replaceCount == 0 and not f.canReplace
+    f.setAllChecked(True)
+    assert f.replaceCount == 2
+
+    f = finder_search(backend, r"(P)ip", regex=True)
+    f.setReplace(True, r"\2")
+    assert f.error.startswith("Invalid replacement") and not f.canReplace
+    f.setReplace(True, r"\1op")
+    assert f.error == "" and f.results.row(0).replacement == "Pop"
+    f.setReplace(False, r"\1op")
+    assert not f.canReplace and f.results.row(0).replacement == ""
+
+
+def test_add_system_turn(backend, project_file):
+    backend.openProject(url(project_file))
+    prompt = backend.messages.data(backend.messages.index(0))
+    backend.addSystemTurn()  # already starts with one: nothing happens
+    assert backend.messages.rowCount() == 3
+
+    backend.deleteMessage(0)
+    backend.addSystemTurn()  # back at the top, with the data's common prompt
+    assert backend.messages.rowCount() == 3
+    assert backend.messages.data(backend.messages.index(0), MessageListModel.RoleRole) == "system"
+    assert backend.messages.data(backend.messages.index(0)) == prompt
+    backend.undoEdit()
+    assert backend.messages.data(backend.messages.index(0), MessageListModel.RoleRole) == "user"
+
+    backend.projectSettings.save("You are Bo.", False)  # a stored prompt wins, even when off
+    backend.addSystemTurn()
+    assert backend.messages.data(backend.messages.index(0)) == "You are Bo."
+
+
+def test_project_settings_system_prompt(backend, project_file):
+    ps = backend.projectSettings
+    assert not ps.available and ps.systemPrompt == ""
+    backend.openProject(url(project_file))
+    common = backend.messages.data(backend.messages.index(0))
+    assert ps.available and ps.prefilled and ps.systemPrompt == common and not ps.systemPromptEnabled
+
+    backend.newConversation()  # off: no system turn
+    assert backend.messages.rowCount() == 1
+    backend.undoReview()
+
+    ps.save("You are Bo.", True)
+    assert not ps.prefilled and ps.systemPrompt == "You are Bo." and ps.systemPromptEnabled
+    assert ps.plan("You are Bo.") == {"insert": 0, "replace": 4}
+    backend.newConversation()  # on: starts with the prompt
+    assert backend.messages.rowCount() == 2
+    assert backend.messages.data(backend.messages.index(0)) == "You are Bo."
+    backend.undoReview()
+
+    notes, notices = [], []
+    backend.undoNote.connect(notes.append)
+    ps.notice.connect(notices.append)
+    backend.setCurrentRow(0)
+    ps.applyToAll("You are Pip.")
+    assert notices[-1] == "System prompt applied to 4 conversations. Undo with Ctrl+Z"
+    assert backend.messages.data(backend.messages.index(0)) == "You are Pip."  # open conversation refreshed
+    ps.applyToAll("You are Pip.")
+    assert notices[-1] == "Every conversation already starts with this prompt"
+    backend.undoFinder()
+    assert notes[-1] == "Undone: system prompt apply in 4 conversations"
+    assert backend.messages.data(backend.messages.index(0)) == common
+    assert ps.systemPrompt == "You are Pip."  # the setting itself is not undone
+
+
+def test_export_with_tag_filter(backend, project_file, tmp_path):
+    backend.openProject(url(project_file))
+    backend.addTag("night")
+    backend.keep()
+    backend.addTag("night")
+    assert backend.exportCount("all", "") == 4
+    assert backend.exportCount("all", "night") == 2
+    assert backend.exportCount("keep", "night") == 1
+    assert backend.exportCount("all", "night AND") == -1
+    assert backend.exportCount("bogus", "") == 0
+
+    messages = []
+    backend.message.connect(messages.append)
+    out = tmp_path / "out.json"
+    backend.exportTo(url(out), "all", "NIGHT")
+    assert messages[-1] == "Exported 2 conversations to out.json." and len(json.loads(out.read_text("utf-8"))) == 2
+    backend.exportTo(url(out), "all", "(")
+    assert messages[-1].startswith("Export failed: invalid tag filter")
+
+
+def test_replace_settings_and_system_turn_keyboard(app, settings, project_file):
+    from PySide6.QtCore import Qt
+    from PySide6.QtTest import QTest
+
+    backend = Backend(settings=settings)
+    warnings = []
+    engine = create_engine(backend, settings, lambda ws: warnings.extend(w.toString() for w in ws))
+    window = engine.rootObjects()[0]
+    window.show()
+    window.requestActivate()
+    assert QTest.qWaitForWindowActive(window)
+    backend.openProject(url(project_file))
+
+    def key(k, mods=Qt.KeyboardModifier.NoModifier):
+        QTest.keyClick(window, k, mods)
+        for _ in range(5):
+            app.processEvents()
+
+    def type_text(text):  # lowercase letters only
+        for ch in text:
+            key(getattr(Qt.Key, f"Key_{ch.upper()}"))
+
+    # "+ system" in edit mode: the turn goes to the top, filled and shown.
+    review = window.findChild(QObject, "reviewScreen")
+    view = window.findChild(QObject, "messageView")
+    prompt = backend.messages.data(backend.messages.index(0))
+    backend.deleteMessage(0)
+    key(Qt.Key.Key_E)
+    review.insertTurn(backend.messages.rowCount(), "system")
+    QTest.qWait(50)
+    assert backend.messages.data(backend.messages.index(0)) == prompt
+    assert view.property("showSystem") is True and view.property("currentTurn") == 0
+    key(Qt.Key.Key_E, Qt.KeyboardModifier.ControlModifier)
+    assert review.property("editing") is False
+
+    # Ctrl+H with an empty search: replace opens, the cursor goes to the search field.
+    key(Qt.Key.Key_H, Qt.KeyboardModifier.ControlModifier)
+    assert window.property("mode") == "finder"
+    assert window.findChild(QObject, "searchField").property("activeFocus") is True
+    type_text("pip")
+    QTest.qWait(400)
+    key(Qt.Key.Key_H, Qt.KeyboardModifier.ControlModifier)  # now the replacement field
+    assert window.findChild(QObject, "replaceField").property("activeFocus") is True
+    type_text("bo")
+    QTest.qWait(400)
+    assert backend.finder.replaceCount == 2 and backend.finder.canReplace
+    key(Qt.Key.Key_Return)  # into the results
+    key(Qt.Key.Key_Space)  # uncheck the first match
+    assert backend.finder.replaceCount == 1 and not backend.finder.results.row(0).checked
+    key(Qt.Key.Key_Space)
+    assert backend.finder.replaceCount == 2
+
+    # Replace through the dialog with the cursor in the replacement field: Ctrl+Z
+    # afterwards undoes the replace, not the field's text.
+    from PySide6.QtCore import QMetaObject
+
+    window.findChild(QObject, "replaceField").forceActiveFocus()
+    dialog = window.findChild(QObject, "replaceDialog")
+    dialog.open()
+    QTest.qWait(300)
+    QMetaObject.invokeMethod(dialog, "accept")
+    QTest.qWait(300)
+    assert backend.finder.matchCount == 0  # every "Pip" replaced
+    key(Qt.Key.Key_Z, Qt.KeyboardModifier.ControlModifier)
+    assert backend.finder.matchCount == 2
+    assert window.findChild(QObject, "replaceField").property("text") == "bo"
+
+    # Ctrl+, opens Settings on the Project section, pre-filled.
+    key(Qt.Key.Key_Comma, Qt.KeyboardModifier.ControlModifier)
+    assert window.property("mode") == "settings"
+    editor = window.findChild(QObject, "promptEditor")
+    assert editor.property("text") == prompt
+    assert window.findChild(QObject, "prefillNote").property("visible") is True
+
+    # Apply to all from the editor, then Ctrl+Z undoes the apply (not the editor's text).
+    editor.forceActiveFocus()
+    type_text("x")
+    switch = window.findChild(QObject, "promptSwitch")
+    switch.toggle()
+    switch.toggled.emit()
+    dialog = window.findChild(QObject, "applyPromptDialog")
+    QMetaObject.invokeMethod(dialog, "ask")
+    QTest.qWait(300)
+    QMetaObject.invokeMethod(dialog, "accept")
+    QTest.qWait(300)
+    first = backend.project.get(1).messages[0].content
+    assert first != prompt and first.replace("x", "", 1) == prompt
+    key(Qt.Key.Key_Z, Qt.KeyboardModifier.ControlModifier)
+    assert backend.project.get(1).messages[0].content == prompt
+
+    key(Qt.Key.Key_1, Qt.KeyboardModifier.ControlModifier)
+    assert window.property("mode") == "review"
+    backend.close()  # back to the start screen after both dialogs were shown: no binding loops
+    QTest.qWait(100)
+    assert warnings == []
     del engine

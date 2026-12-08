@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
+from collections import Counter
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from enum import Enum
@@ -22,9 +23,9 @@ from typing import Any, Callable, Iterable, Iterator
 
 from . import io
 from .io import FileFormat
-from .model import ARCHIVE, STATUSES, Conversation, Issue, Message, validate
+from .model import ARCHIVE, STATUSES, SYSTEM, Conversation, Issue, Message, validate
 from .schema import SchemaSpec
-from .search import Match, SearchResult, find_all, snippet
+from .search import Match, Replacer, SearchResult, find_all, replace_spans, snippet
 from .tags import TagFilter
 
 SCHEMA_VERSION = 1
@@ -78,6 +79,10 @@ BULK_PREFIX = "bulk."
 
 _ORDER = "ORDER BY source_index IS NULL, source_index, id"
 _UI_PREFIX = "ui."
+# Project configuration (Settings → Project). Stored in the project table; not
+# part of undo history and never exported (only an applied prompt is data).
+_SYSTEM_PROMPT = "system_prompt"
+_SYSTEM_PROMPT_ENABLED = "system_prompt.enabled"
 
 
 class ProjectError(Exception):
@@ -204,7 +209,9 @@ class Project:
         return self._meta.get(_UI_PREFIX + key, default)
 
     def set_ui_state(self, key: str, value: str | None) -> None:
-        full = _UI_PREFIX + key
+        self._set_meta(_UI_PREFIX + key, value)
+
+    def _set_meta(self, full: str, value: str | None) -> None:
         if self._meta.get(full) == value:
             return
         with self._conn:
@@ -218,6 +225,67 @@ class Project:
                     (full, value),
                 )
                 self._meta[full] = value
+
+    # -- project system prompt -----------------------------------------------
+
+    # The prompt every conversation should start with (plan §8.1). Saving it
+    # changes no conversation: apply_system_prompt() does, as one bulk step.
+
+    def system_prompt(self) -> str | None:
+        """The stored project system prompt, or None if none was saved yet."""
+        return self._meta.get(_SYSTEM_PROMPT)
+
+    def system_prompt_enabled(self) -> bool:
+        return self._meta.get(_SYSTEM_PROMPT_ENABLED) == "1"
+
+    def set_system_prompt(self, text: str, enabled: bool) -> None:
+        self._set_meta(_SYSTEM_PROMPT, text)
+        self._set_meta(_SYSTEM_PROMPT_ENABLED, "1" if enabled else "0")
+
+    def common_system_prompt(self) -> str | None:
+        """The most common text of a leading system turn, or None if no
+        conversation starts with one (ties: the one seen first)."""
+        mask = (1 << _FTS_SHIFT) - 1
+        counts = Counter(
+            content for rowid, content in self._conn.execute(
+                "SELECT rowid, content FROM messages_fts WHERE role = ? ORDER BY rowid", (SYSTEM,)
+            ) if rowid & mask == 0
+        )
+        return counts.most_common(1)[0][0] if counts else None
+
+    def _system_prompt_changes(self, text: str) -> tuple[list[int], list[int]]:
+        """(ids that need a system turn inserted, ids whose leading one differs)."""
+        insert, replace = [], []
+        for cid, data_json in self._conn.execute(f"SELECT id, data_json FROM conversations {_ORDER}"):
+            messages = json.loads(data_json)
+            if not messages or messages[0]["role"] != SYSTEM:
+                insert.append(cid)
+            elif messages[0].get("content") != text:
+                replace.append(cid)
+        return insert, replace
+
+    def system_prompt_plan(self, text: str) -> tuple[int, int]:
+        """How many conversations applying ``text`` would give a new system turn,
+        and how many would have their leading one replaced."""
+        insert, replace = self._system_prompt_changes(text)
+        return len(insert), len(replace)
+
+    def apply_system_prompt(self, text: str) -> list[int]:
+        """Make ``text`` the first turn of every conversation: replace a leading
+        system turn's text, or insert one. One undo step (``bulk.system_prompt``).
+        Returns the changed ids."""
+        insert, replace = self._system_prompt_changes(text)
+        changed = set(insert) | set(replace)
+        ids = [cid for cid in self.ids() if cid in changed]
+        with self.batch():
+            for cid in ids:
+                conv = self.get(cid)
+                if conv.messages and conv.messages[0].role == SYSTEM:
+                    conv.messages[0].content = text
+                else:
+                    conv.messages.insert(0, Message(SYSTEM, text))
+                self._write(conv, BULK_PREFIX + "system_prompt")
+        return ids
 
     # -- reading -------------------------------------------------------------
 
@@ -342,6 +410,11 @@ class Project:
         """
         if conversation.id is None:
             raise ValueError("Conversation has no id.")
+        self._write(conversation, "edit")
+        return validate(conversation)
+
+    def _write(self, conversation: Conversation, action: str) -> None:
+        """Store the messages / extra keys of ``conversation`` as history ``action``."""
         data_json, extra_json = _encode(conversation)
 
         def mutate() -> None:
@@ -351,8 +424,53 @@ class Project:
             )
             _index_messages(self._conn, conversation.id, conversation.messages)
 
-        self._change(conversation.id, "edit", mutate)
-        return validate(conversation)
+        self._change(conversation.id, action, mutate)
+
+    def replace(
+        self,
+        pattern: re.Pattern[str],
+        replacer: Replacer,
+        roles: Iterable[str],
+        ids: Iterable[int],
+        exclude: Iterable[tuple[int, int, int, int]] = (),
+    ) -> tuple[list[int], int]:
+        """Replace every match of ``pattern`` in the text messages with a role in
+        ``roles`` of the conversations ``ids``, except the matches in ``exclude``
+        (conversation id, message index, start, end). One undo step
+        (``bulk.replace``). Returns the changed ids (in ``ids`` order) and the
+        number of replacements. Raises SearchError for an invalid replacement,
+        before anything is stored."""
+        roles = set(roles)
+        order = list(ids)
+        wanted = set(order)
+        skip: dict[tuple[int, int], set[tuple[int, int]]] = {}
+        for cid, index, start, end in exclude:
+            skip.setdefault((cid, index), set()).add((start, end))
+        mask = (1 << _FTS_SHIFT) - 1
+        hits: dict[int, list[int]] = {}  # cid -> message indexes with a match
+        for rowid, role, content in self._conn.execute("SELECT rowid, role, content FROM messages_fts ORDER BY rowid"):
+            cid = rowid >> _FTS_SHIFT
+            if cid in wanted and role in roles and find_all(pattern, content):
+                hits.setdefault(cid, []).append(rowid & mask)
+        changed: list[int] = []
+        total = 0
+        with self.batch():
+            for cid in order:
+                if cid not in hits:
+                    continue
+                conv = self.get(cid)
+                count = 0
+                for index in hits[cid]:
+                    msg = conv.messages[index]
+                    if not isinstance(msg.content, str):
+                        continue
+                    msg.content, n = replace_spans(msg.content, pattern, replacer, skip.get((cid, index), ()))
+                    count += n
+                if count:
+                    self._write(conv, BULK_PREFIX + "replace")
+                    changed.append(cid)
+                    total += count
+        return changed, total
 
     def add_conversation(self, conversation: Conversation) -> int:
         """Add a conversation created in the app (one undo step). Returns its id.
@@ -596,8 +714,11 @@ class Project:
 
     # -- export --------------------------------------------------------------
 
-    def export(self, path: str | Path, statuses: str | Iterable[str] | None = None) -> int:
-        """Write the conversations with the given statuses (all if None) to ``path``.
+    def export(
+        self, path: str | Path, statuses: str | Iterable[str] | None = None, tag_filter: TagFilter | None = None
+    ) -> int:
+        """Write the conversations with the given statuses (all if None) that
+        match ``tag_filter`` (all if None) to ``path``.
 
         The output uses the source's schema and formatting and contains no
         project-only data (status, tags, archive reasons). Returns the count.
@@ -606,6 +727,8 @@ class Project:
         if path.resolve() == self.source_path.resolve():
             raise ProjectError("Refusing to overwrite the source file.")
         conversations = list(self.conversations(statuses))
+        if tag_filter is not None:
+            conversations = [c for c in conversations if tag_filter.matches(c.tags)]
         io.save(path, conversations, self.schema, self.format)
         return len(conversations)
 

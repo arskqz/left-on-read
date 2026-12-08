@@ -9,6 +9,7 @@ result snippets.
 from __future__ import annotations
 
 import re
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 
 from .model import ASSISTANT, USER
@@ -79,6 +80,47 @@ class SearchResult:
 def find_all(pattern: re.Pattern[str], text: str) -> list[tuple[int, int]]:
     """Non-empty match spans of ``pattern`` in ``text``."""
     return [(m.start(), m.end()) for m in pattern.finditer(text) if m.end() > m.start()]
+
+
+Replacer = Callable[["re.Match[str]"], str]
+
+
+def compile_replacement(options: SearchOptions, template: str) -> Replacer:
+    """The function that turns a match into its replacement text.
+
+    Plain searches insert ``template`` literally (backslashes included); regex
+    searches expand it like ``re.sub`` (``\\1``, ``\\g<name>``). An invalid
+    template raises SearchError when it is first used on a match."""
+    if not options.regex:
+        return lambda _match: template
+
+    def expand(match: re.Match[str]) -> str:
+        try:
+            return match.expand(template)
+        except (re.error, IndexError) as e:
+            raise SearchError(f"Invalid replacement: {e}") from None
+
+    return expand
+
+
+def replace_spans(
+    text: str, pattern: re.Pattern[str], replacer: Replacer, skip: Iterable[tuple[int, int]] = ()
+) -> tuple[str, int]:
+    """``text`` with every non-empty match replaced, except the spans in ``skip``.
+    Returns the new text and the number of replacements made."""
+    skip = set(skip)
+    out, pos, count = [], 0, 0
+    for m in pattern.finditer(text):
+        if m.end() == m.start() or (m.start(), m.end()) in skip:
+            continue
+        out.append(text[pos:m.start()])
+        out.append(replacer(m))
+        pos = m.end()
+        count += 1
+    if count == 0:
+        return text, 0
+    out.append(text[pos:])
+    return "".join(out), count
 
 
 def snippet(content: str, start: int, end: int, width: int = SNIPPET_WIDTH) -> tuple[str, str, str]:
